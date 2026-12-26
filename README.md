@@ -45,7 +45,8 @@ In Rex öffnet sich der Diff als Floating Pane über `gitte`. Außerhalb von Rex
 | `p` | den aktuellen Branch pushen |
 | `u` | pullen |
 
-- **Commit:** `c` öffnet einen Dialog für die Nachricht, `gitte` startet dafür keinen Editor. Der Commit enthält immer alle offenen Änderungen, auch neue Dateien. Hooks und Signaturen gelten wie in der Shell.
+- **Commit:** `c` öffnet unten eine Leiste für die Nachricht, `gitte` startet dafür keinen Editor. Ohne Auswahl enthält der Commit alle offenen Änderungen, auch neue Dateien. Hooks und Signaturen gelten wie in der Shell.
+- **Dateien auswählen:** In der Dateiliste der offenen Änderungen hat jede Datei ein Häkchen. Ein Tipp auf das Häkchen oder die Leertaste nimmt sie aus dem Commit heraus (`○`) oder wieder hinein (`✓`). Abgewählte Dateien bleiben unverändert liegen. Nach dem Commit sind wieder alle ausgewählt.
 - **Push:** legt beim ersten Mal den Branch auf dem Remote an und überschreibt dort nie etwas.
 - **Pull:** holt nur, wenn sich dein Branch ohne Merge vorspulen lässt. Haben sich beide Seiten geändert, meldet `gitte` das und ändert nichts.
 
@@ -81,7 +82,7 @@ Alles, was die Oberfläche kann, gibt es auch als Befehl ohne Oberfläche. So ar
 | `gitte log [-n N]` | die neuesten Commits aller Branches, ohne `-n` 20 |
 | `gitte branches` | Worktrees, Branches und Branches, die es nur auf dem Remote gibt |
 | `gitte diff [REVISION]` | Änderungen als Patch, mit `--json` als Liste der Dateien |
-| `gitte commit -m MESSAGE` | alle offenen Änderungen committen |
+| `gitte commit -m MESSAGE [PATH...]` | alle offenen Änderungen committen, mit `PATH` nur diese Dateien |
 | `gitte push` | den aktuellen Branch pushen |
 | `gitte pull` | pullen, nur ohne Merge |
 | `gitte reload` | jedes offene `gitte` für dieses Repository lädt neu |

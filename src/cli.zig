@@ -14,6 +14,7 @@ const Options = struct {
     message: ?[]const u8 = null,
     limit: u32 = 20,
     revision: ?[]const u8 = null,
+    paths: []const []const u8 = &.{},
 };
 
 const global_options =
@@ -87,15 +88,18 @@ fn help(command: Command) []const u8 {
         \\
         ++ global_options,
         .commit =>
-        \\Commit all uncommitted changes, including new files. Hooks and signing
-        \\apply as in the shell. No editor is started.
+        \\Commit all uncommitted changes, including new files. With PATH only
+        \\those files are committed and the rest stays as it is. PATH is relative
+        \\to the root of the repository, as gitte status prints it. Hooks and
+        \\signing apply as in the shell. No editor is started.
         \\
         \\Examples:
         \\  gitte commit -m "fix: round totals to cents"
+        \\  gitte commit -m "docs: add setup notes" README.md docs/setup.md
         \\  gitte commit -m "docs: describe the release" --json
         \\
         \\Usage:
-        \\  gitte commit -m MESSAGE [options]
+        \\  gitte commit -m MESSAGE [PATH...] [options]
         \\
         \\Options:
         \\  -m, --message MESSAGE  use MESSAGE as the commit message
@@ -240,6 +244,7 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--json")) options.json = true;
     }
+    var paths: std.ArrayList([]const u8) = .empty;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         const arg: []const u8 = args[index];
@@ -254,6 +259,8 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
             const text = value(arena, io, options.json, args, &index);
             options.limit = std.fmt.parseInt(u32, text, 10) catch
                 failWith(arena, io, options.json, "--limit needs a number");
+        } else if (command == .commit and arg.len > 0 and arg[0] != '-') {
+            paths.append(arena, arg) catch failWith(arena, io, options.json, "out of memory");
         } else if ((command == .diff or command == .select) and options.revision == null and arg.len > 0 and arg[0] != '-') {
             options.revision = arg;
         } else {
@@ -263,6 +270,7 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
             failWith(arena, io, options.json, text);
         }
     }
+    options.paths = paths.items;
     return options;
 }
 
@@ -391,7 +399,10 @@ fn commit(context: Context) !void {
     if (message.len == 0) context.fail("commit needs a message, use -m MESSAGE", .{});
     if (!try context.repo.hasChanges(arena)) context.fail("nothing to commit", .{});
 
-    const outcome = try context.repo.commitAll(arena, message);
+    const outcome = if (context.options.paths.len == 0)
+        try context.repo.commitAll(arena, message)
+    else
+        try context.repo.commitPaths(arena, message, context.options.paths);
     if (!outcome.ok) context.fail("{s}", .{outcome.text});
 
     _ = context.tell(.reload);

@@ -55,7 +55,7 @@ In der breiten Ansicht steht die Spalte mit Branches und Tags links vom Graph un
 
 Commit, Push und Pull laufen über `git.Repo.act`. Die Funktion liefert statt eines Fehlers ein `Outcome` mit einem Satz, den `git.explain` aus der Ausgabe von Git bildet. `gitte` zeichnet vor dem Aufruf einmal neu, damit `committing…` sichtbar ist, und lädt danach alles neu.
 
-- **Commit:** `git add -A`, dann `git commit -m`. Hooks und Signaturen gelten wie in der Shell. Die Nachricht kommt aus einem eigenen Dialog, Git startet keinen Editor.
+- **Commit:** `git add -A`, dann `git commit -m`. Hooks und Signaturen gelten wie in der Shell. Ohne Auswahl gehen alle Änderungen in den Commit. Abgewählte Dateien merkt sich die Oberfläche nur im Speicher (`App.skipped`), der Index von Git bleibt unberührt; der Commit läuft dann als `git add -A -- <Pfade>` und `git commit -m <Nachricht> -- <Pfade>`. Eine eigene Ansicht für „staged“ und die Auswahl einzelner Zeilen gibt es bewusst nicht, das wäre mehr, als gitte braucht (2026-12-26). Die Nachricht kommt aus einer Leiste am unteren Rand über die ganze Breite, Git startet keinen Editor. Die Leiste liegt bewusst unten und nicht in der Mitte, damit der Graph sichtbar bleibt (Wunsch von Jonas Kwiedor, 2026-12-26). Das Feld bricht auf bis zu drei Zeilen um.
 - **Push:** `git push`, ohne Upstream `git push --set-upstream <erstes Remote> <branch>`. Nie mit `--force`.
 - **Pull:** `git pull --ff-only`. Einen Merge oder Rebase gibt es noch nicht, weil `gitte` Konflikte nicht anzeigen kann.
 - `GIT_TERMINAL_PROMPT=0` ist gesetzt, damit Git nicht im Terminal nach einem Passwort fragt und die Oberfläche zerstört. Zugangsdaten müssen aus dem SSH-Agenten oder einem Credential Helper kommen.

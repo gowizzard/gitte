@@ -40,6 +40,7 @@ const Action = enum {
     activate,
     toggle_focus,
     focus_files,
+    toggle_file,
     reload,
     quit,
     close_diff,
@@ -120,6 +121,8 @@ const Layout = struct {
     files_y: u16 = 0,
     files_first: usize = 0,
     files_rows: u16 = 0,
+    check_x: u16 = 0,
+    check_end: u16 = 0,
     compact: bool = false,
 };
 
@@ -154,6 +157,7 @@ pub const App = struct {
     side_top: usize = 0,
     side_rows: []const ?usize = &.{},
     file_selected: usize = 0,
+    skipped: std.ArrayList([]u8) = .empty,
     input: ?Input = null,
 
     theme: Theme = .{},
@@ -198,6 +202,8 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        for (self.skipped.items) |path| self.gpa.free(path);
+        self.skipped.deinit(self.gpa);
         self.data_arena.deinit();
         self.frame_arena.deinit();
         self.details_arena.deinit();
@@ -339,6 +345,7 @@ pub const App = struct {
         const logged = try self.repo.log(arena, log_limit);
         const history = try git.withStashes(arena, logged, try self.repo.stashes(arena));
         self.commits = try self.withChanges(arena, history);
+        try self.dropStaleSkips(arena);
         const nodes = try arena.alloc(graph.Node, self.commits.len);
         for (self.commits, nodes) |commit, *node| {
             node.* = .{ .hash = commit.hash, .parents = commit.parents };
@@ -428,6 +435,48 @@ pub const App = struct {
         if (outcome.ok) self.setMessage(done, .{}) else self.setError(failure_buf[0..len]);
     }
 
+    fn onChanges(self: *const App) bool {
+        return self.commits.len > 0 and self.commits[self.selected].kind == .changes;
+    }
+
+    fn isSkipped(self: *const App, path: []const u8) bool {
+        for (self.skipped.items) |skipped| {
+            if (std.mem.eql(u8, skipped, path)) return true;
+        }
+        return false;
+    }
+
+    fn toggleFile(self: *App, index: usize) !void {
+        if (!self.onChanges()) return;
+        const details = self.details orelse return;
+        if (index >= details.files.len) return;
+        const path = details.files[index].path;
+        for (self.skipped.items, 0..) |skipped, slot| {
+            if (!std.mem.eql(u8, skipped, path)) continue;
+            self.gpa.free(self.skipped.swapRemove(slot));
+            return;
+        }
+        const copy = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(copy);
+        try self.skipped.append(self.gpa, copy);
+    }
+
+    fn dropStaleSkips(self: *App, arena: Allocator) !void {
+        if (self.skipped.items.len == 0) return;
+        const changes = try self.repo.changes(arena);
+        var slot: usize = 0;
+        while (slot < self.skipped.items.len) {
+            const present = for (changes.files) |file| {
+                if (std.mem.eql(u8, file.path, self.skipped.items[slot])) break true;
+            } else false;
+            if (present) {
+                slot += 1;
+            } else {
+                self.gpa.free(self.skipped.swapRemove(slot));
+            }
+        }
+    }
+
     fn hasChanges(self: *const App) bool {
         return self.commits.len > 0 and self.commits[0].kind == .changes;
     }
@@ -510,6 +559,8 @@ pub const App = struct {
             if (self.focus == .sidebar) self.focus = .graph else try self.perform(.focus_files);
         } else if (key.matches(Key.enter, .{})) {
             try self.perform(.activate);
+        } else if (key.matches(' ', .{})) {
+            try self.perform(.toggle_file);
         } else if (key.matches('c', .{})) {
             try self.perform(.commit);
         } else if (key.matches('p', .{})) {
@@ -528,6 +579,7 @@ pub const App = struct {
             .focus_files => if (self.filesAvailable()) {
                 self.focus = .files;
             },
+            .toggle_file => if (self.focus == .files) try self.toggleFile(self.file_selected),
             .activate => switch (self.focus) {
                 .graph => try self.openDiff(0),
                 .files => try self.openDiff(self.file_selected),
@@ -535,6 +587,10 @@ pub const App = struct {
             },
             .commit => {
                 if (!self.hasChanges()) return self.setMessage("nothing to commit", .{});
+                const current = self.currentWorktree() orelse return;
+                if (self.skipped.items.len >= current.status.changes) {
+                    return self.setMessage("every file is left out, include one first", .{});
+                }
                 self.input = .{};
             },
             .cancel => self.input = null,
@@ -543,8 +599,24 @@ pub const App = struct {
                 const text = std.mem.trim(u8, input.text(), " ");
                 if (text.len == 0) return self.setMessage("type a message first", .{});
                 self.busy("committing…");
-                const outcome = try self.repo.commitAll(self.frame_arena.allocator(), text);
-                if (outcome.ok) self.input = null;
+                const arena = self.frame_arena.allocator();
+                var outcome: git.Outcome = undefined;
+                if (self.skipped.items.len == 0) {
+                    outcome = try self.repo.commitAll(arena, text);
+                } else {
+                    const changes = try self.repo.changes(arena);
+                    var paths: std.ArrayList([]const u8) = .empty;
+                    for (changes.files) |file| {
+                        if (!self.isSkipped(file.path)) try paths.append(arena, file.path);
+                    }
+                    if (paths.items.len == 0) return self.setMessage("every file is left out, include one first", .{});
+                    outcome = try self.repo.commitPaths(arena, text, paths.items);
+                }
+                if (outcome.ok) {
+                    self.input = null;
+                    for (self.skipped.items) |path| self.gpa.free(path);
+                    self.skipped.clearRetainingCapacity();
+                }
                 try self.finish(outcome, "committed");
             },
             .push => {
@@ -720,7 +792,11 @@ pub const App = struct {
                 } else if (on_file and !in_side) {
                     self.file_selected = self.layout.files_first + (row - self.layout.files_y);
                     if (self.filesAvailable()) self.focus = .files;
-                    try self.openDiff(self.file_selected);
+                    if (col >= self.layout.check_x and col < self.layout.check_end) {
+                        try self.toggleFile(self.file_selected);
+                    } else {
+                        try self.openDiff(self.file_selected);
+                    }
                 } else if (in_side) {
                     if (row < self.layout.body_top) return;
                     const index = row - self.layout.body_top;
@@ -777,17 +853,17 @@ pub const App = struct {
 
     fn drawInput(self: *App, win: Window) void {
         const input = if (self.input) |*value| value else return;
-        if (win.height < 7) return;
+        if (win.height < 5 or win.width < 16) return;
         const arena = self.frame_arena.allocator();
         const roomy = win.height >= 13;
-        const width: u16 = @min(win.width - 2, 64);
+        const width = win.width;
         const inner = width - 4;
-        const room = inner -| 2;
+        const room = inner - 2;
 
         var starts: [3]usize = @splat(0);
         var line_count: usize = 1;
         var offset: usize = 0;
-        while (room > 0 and offset < input.len) {
+        while (offset < input.len) {
             const len = ui.wrapEnd(win, input.buf[offset..input.len], room);
             if (len == 0 or offset + len >= input.len) break;
             offset += len;
@@ -801,51 +877,43 @@ pub const App = struct {
             }
         }
         const field_rows: u16 = if (roomy) @intCast(line_count) else 1;
-        const height: u16 = (if (roomy) @as(u16, 8) else 4) + field_rows;
-        const x = (win.width - width) / 2;
-        const y: u16 = if (roomy) @max(self.layout.body_top + 1, (win.height -| height) / 3) else self.layout.body_top;
-        const box = win.child(.{ .x_off = x, .y_off = y, .width = width, .height = height });
+        const height: u16 = field_rows + (if (roomy) @as(u16, 4) else 2);
+        const y = win.height - height;
+        const sheet = win.child(.{ .y_off = y, .width = width, .height = height });
         const bg = self.theme.surface();
-        const edge: Style = .{ .fg = self.theme.accent(), .bg = bg };
-        box.fill(.{ .style = .{ .bg = bg } });
+        sheet.fill(.{ .style = .{ .bg = bg } });
 
-        var col: u16 = 1;
-        while (col + 1 < width) : (col += 1) {
-            box.writeCell(col, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = edge });
-            box.writeCell(col, height - 1, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = edge });
+        var col: u16 = 0;
+        while (col < width) : (col += 1) {
+            sheet.writeCell(col, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = .{ .fg = self.theme.accent(), .bg = bg } });
         }
-        var row: u16 = 1;
-        while (row + 1 < height) : (row += 1) {
-            box.writeCell(0, row, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = edge });
-            box.writeCell(width - 1, row, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = edge });
-        }
-        box.writeCell(0, 0, .{ .char = .{ .grapheme = "╭", .width = 1 }, .style = edge });
-        box.writeCell(width - 1, 0, .{ .char = .{ .grapheme = "╮", .width = 1 }, .style = edge });
-        box.writeCell(0, height - 1, .{ .char = .{ .grapheme = "╰", .width = 1 }, .style = edge });
-        box.writeCell(width - 1, height - 1, .{ .char = .{ .grapheme = "╯", .width = 1 }, .style = edge });
 
         const current = self.currentWorktree();
         const branch: []const u8 = if (current) |wt| wt.branch orelse "this commit" else "this folder";
-        const title = std.fmt.allocPrint(arena, " Commit to {s} ", .{fit(arena, box, branch, inner -| 13)}) catch return;
-        _ = put(box, 2, 0, inner, title, .{ .fg = self.theme.accent(), .bg = bg, .bold = true });
-
-        var line: u16 = 1;
-        if (roomy) {
-            const count: u32 = if (current) |wt| wt.status.changes else 0;
-            const summary = if (count == 1)
-                "Your 1 change goes into this commit."
-            else
-                std.fmt.allocPrint(arena, "All {d} changes go into this commit.", .{count}) catch return;
-            _ = put(box, 2, 2, inner, fit(arena, box, summary, inner), .{ .fg = self.theme.muted(), .bg = bg });
-            _ = put(box, 2, 4, inner, "MESSAGE", .{ .fg = self.theme.faint(), .bg = bg, .bold = true });
-            line = 5;
+        const count: u32 = if (current) |wt| wt.status.changes else 0;
+        const left_out: u32 = @intCast(@min(self.skipped.items.len, count));
+        const summary = if (left_out > 0)
+            std.fmt.allocPrint(arena, " {d} of {d} changes ", .{ count - left_out, count }) catch return
+        else if (count == 1)
+            " 1 change "
+        else
+            std.fmt.allocPrint(arena, " {d} changes ", .{count}) catch return;
+        const summary_width: u16 = if (width >= 36) sheet.gwidth(summary) else 0;
+        const title = std.fmt.allocPrint(arena, " Commit to {s} ", .{
+            fit(arena, sheet, branch, inner -| (13 + summary_width)),
+        }) catch return;
+        const title_end = put(sheet, 2, 0, inner, title, .{ .fg = self.theme.accent(), .bg = bg, .bold = true });
+        const summary_x = width -| (2 + summary_width);
+        if (summary_width > 0 and summary_x > title_end) {
+            _ = put(sheet, summary_x, 0, width, summary, .{ .fg = self.theme.muted(), .bg = bg });
         }
 
+        const line: u16 = if (roomy) 2 else 1;
         const field_bg = self.theme.selection(true);
-        box.child(.{ .x_off = 2, .y_off = line, .width = inner, .height = field_rows }).fill(.{ .style = .{ .bg = field_bg } });
+        sheet.child(.{ .x_off = 2, .y_off = line, .width = inner, .height = field_rows }).fill(.{ .style = .{ .bg = field_bg } });
         if (input.len == 0) {
-            _ = put(box, 3, line, room, fit(arena, box, "What did you change?", room), .{ .fg = self.theme.faint(), .bg = field_bg });
-            box.showCursor(3, line);
+            _ = put(sheet, 3, line, room, fit(arena, sheet, "What did you change?", room), .{ .fg = self.theme.faint(), .bg = field_bg });
+            sheet.showCursor(3, line);
         } else {
             const text = arena.dupe(u8, input.text()) catch return;
             const first: usize = line_count - field_rows;
@@ -854,24 +922,28 @@ pub const App = struct {
                 const index = first + shown;
                 const from = starts[index];
                 const to = if (index + 1 < line_count) starts[index + 1] else text.len;
-                const end = put(box, 3, line + shown, room, text[from..to], .{ .bg = field_bg });
-                if (index + 1 == line_count) box.showCursor(@min(end, 3 + room), line + shown);
+                const end = put(sheet, 3, line + shown, room, text[from..to], .{ .bg = field_bg });
+                if (index + 1 == line_count) sheet.showCursor(@min(end, 3 + room), line + shown);
             }
         }
 
-        const buttons_row = height - 2;
+        const buttons_row = height - 1;
         const commit_label = " Commit ";
         const cancel_label = " Cancel ";
-        const commit_x = width -| (2 + box.gwidth(commit_label));
-        const cancel_x = commit_x -| (1 + box.gwidth(cancel_label));
-        _ = put(box, cancel_x, buttons_row, width, cancel_label, .{ .bg = self.theme.selection(false) });
-        _ = put(box, commit_x, buttons_row, width, commit_label, .{
+        const commit_x = width -| (2 + sheet.gwidth(commit_label));
+        const cancel_x = commit_x -| (1 + sheet.gwidth(cancel_label));
+        const hint = "enter commit   esc cancel";
+        if (cancel_x > 4 + sheet.gwidth(hint)) {
+            _ = put(sheet, 2, buttons_row, width, hint, .{ .fg = self.theme.faint(), .bg = bg });
+        }
+        _ = put(sheet, cancel_x, buttons_row, width, cancel_label, .{ .bg = self.theme.selection(false) });
+        _ = put(sheet, commit_x, buttons_row, width, commit_label, .{
             .fg = .{ .rgb = self.theme.bg },
             .bg = self.theme.accent(),
             .bold = true,
         });
-        self.addHit(x + cancel_x, x + commit_x, y + buttons_row, .cancel);
-        self.addHit(x + commit_x, x + width - 1, y + buttons_row, .submit);
+        self.addHit(cancel_x, commit_x, y + buttons_row, .cancel);
+        self.addHit(commit_x, width - 1, y + buttons_row, .submit);
     }
 
     fn drawWide(self: *App, win: Window) void {
@@ -1034,8 +1106,9 @@ pub const App = struct {
             hints.appendSlice(arena, &.{
                 .{ .key = "↑ ↓", .label = "select file" },
                 .{ .key = "enter", .label = "open file", .action = .activate },
-                .{ .key = "←", .label = "back", .action = .toggle_focus },
             }) catch return &.{};
+            if (self.onChanges()) hints.append(arena, .{ .key = "space", .label = "in or out", .action = .toggle_file }) catch return &.{};
+            hints.append(arena, .{ .key = "←", .label = "back", .action = .toggle_focus }) catch return &.{};
         } else {
             hints.appendSlice(arena, &.{
                 .{ .key = "↑ ↓", .label = "select" },
@@ -1443,7 +1516,11 @@ pub const App = struct {
             deleted += file.deleted orelse 0;
         }
         const noun: []const u8 = if (details.files.len == 1) "file" else "files";
-        const summary = std.fmt.allocPrint(arena, "{d} {s}", .{ details.files.len, noun }) catch return;
+        const left_out = if (commit.kind == .changes) @min(self.skipped.items.len, details.files.len) else 0;
+        const summary = if (left_out > 0)
+            std.fmt.allocPrint(arena, "{d} of {d} {s}", .{ details.files.len - left_out, details.files.len, noun }) catch return
+        else
+            std.fmt.allocPrint(arena, "{d} {s}", .{ details.files.len, noun }) catch return;
         var col = put(win, 1, y, width, summary, .{ .fg = self.theme.muted() });
         const plus = std.fmt.allocPrint(arena, "+{d}", .{added}) catch return;
         col = put(win, col + 1, y, width, plus, .{ .fg = self.theme.positive() });
@@ -1456,12 +1533,22 @@ pub const App = struct {
         self.layout.files_y = origin_y + y;
         self.layout.files_first = 0;
         self.layout.files_rows = @intCast(@min(win.height - y, details.files.len));
+        const pick = commit.kind == .changes;
+        self.layout.check_x = origin_x;
+        self.layout.check_end = if (pick) origin_x + 3 else origin_x;
 
         for (details.files) |file| {
             if (y >= win.height) break;
-            _ = put(win, 1, y, width, "›", .{ .fg = self.theme.accent() });
+            const skipped = pick and self.isSkipped(file.path);
+            if (!pick) {
+                _ = put(win, 1, y, width, "›", .{ .fg = self.theme.accent() });
+            } else if (skipped) {
+                _ = put(win, 1, y, width, "○", .{ .fg = self.theme.faint() });
+            } else {
+                _ = put(win, 1, y, width, "✓", .{ .fg = self.theme.positive() });
+            }
             const room = width -| 2;
-            _ = put(win, 3, y, room, tailFit(win, file.path, room), .{ .fg = self.theme.muted() });
+            _ = put(win, 3, y, room, tailFit(win, file.path, room), .{ .fg = if (skipped) self.theme.faint() else self.theme.muted() });
             y += 1;
         }
     }
@@ -1636,7 +1723,11 @@ pub const App = struct {
             deleted += file.deleted orelse 0;
         }
         const noun: []const u8 = if (details.files.len == 1) "FILE" else "FILES";
-        const title = std.fmt.allocPrint(arena, "{d} {s}", .{ details.files.len, noun }) catch return;
+        const left_out = if (self.onChanges()) @min(self.skipped.items.len, details.files.len) else 0;
+        const title = if (left_out > 0)
+            std.fmt.allocPrint(arena, "{d} OF {d} {s}", .{ details.files.len - left_out, details.files.len, noun }) catch return
+        else
+            std.fmt.allocPrint(arena, "{d} {s}", .{ details.files.len, noun }) catch return;
         var title_col = put(win, x, y, width, title, .{ .fg = self.theme.faint(), .bold = true });
         const plus = std.fmt.allocPrint(arena, "+{d}", .{added}) catch return;
         title_col = put(win, title_col + 2, y, width, plus, .{ .fg = self.theme.positive() });
@@ -1652,23 +1743,39 @@ pub const App = struct {
         self.layout.files_y = self.layout.body_top + y;
         self.layout.files_first = first;
         self.layout.files_rows = @intCast(@min(rows, details.files.len - first));
+        const pick = self.onChanges();
+        const shift_x: u16 = if (pick) 2 else 0;
+        self.layout.check_x = self.layout.detail_x;
+        self.layout.check_end = if (pick) self.layout.detail_x + x + 2 else self.layout.detail_x;
 
         for (details.files[first..], first..) |file, index| {
             if (y >= win.height) break;
             const selected = active and index == self.file_selected;
             const bg: Color = if (selected) self.theme.selection(true) else .default;
             if (selected) win.child(.{ .x_off = 1, .y_off = y, .height = 1 }).fill(.{ .style = .{ .bg = bg } });
+            const skipped = pick and self.isSkipped(file.path);
+            if (pick) {
+                _ = put(win, x, y, 2, if (skipped) "○" else "✓", .{
+                    .fg = if (skipped) self.theme.faint() else self.theme.positive(),
+                    .bg = bg,
+                });
+            }
             const counts = if (file.added) |a|
                 std.fmt.allocPrint(arena, "+{d}", .{a}) catch return
             else
                 "bin";
-            const counts_col = put(win, x, y, 6, counts, .{ .fg = self.theme.positive(), .bg = bg });
+            const counts_col = put(win, x + shift_x, y, 6, counts, .{ .fg = self.theme.positive(), .bg = bg });
             if (file.deleted) |d| {
                 const text = std.fmt.allocPrint(arena, "−{d}", .{d}) catch return;
                 _ = put(win, counts_col + 1, y, 6, text, .{ .fg = self.theme.negative(), .bg = bg });
             }
-            const path_x = x + 12;
-            if (width > 12) _ = put(win, path_x, y, width - 12, tailFit(win, file.path, width - 12), .{ .bg = bg, .bold = selected });
+            const path_x = x + 12 + shift_x;
+            const path_room = width -| (12 + shift_x);
+            if (path_room > 0) _ = put(win, path_x, y, path_room, tailFit(win, file.path, path_room), .{
+                .fg = if (skipped) self.theme.faint() else .default,
+                .bg = bg,
+                .bold = selected,
+            });
             y += 1;
         }
     }
