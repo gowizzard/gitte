@@ -622,43 +622,6 @@ pub const App = struct {
         return list.items;
     }
 
-    fn actionText(self: *App, hint: Hint) []const u8 {
-        const arena = self.frame_arena.allocator();
-        const target = self.switchTarget() orelse "";
-        const current: []const u8 = if (self.currentWorktree()) |wt| wt.branch orelse "this commit" else "this commit";
-        const on_stash = self.commits.len > 0 and self.commits[self.selected].kind == .stash;
-        const action = hint.action orelse return hint.label;
-        return switch (action) {
-            .switch_branch => std.fmt.allocPrint(arena, "Switch to {s}", .{target}) catch hint.label,
-            .merge_branch => std.fmt.allocPrint(arena, "Merge {s} into {s}", .{ target, current }) catch hint.label,
-            .discard => if (on_stash) "Delete this stash" else std.fmt.allocPrint(arena, "Delete {s}", .{target}) catch hint.label,
-            .stash => if (on_stash) "Bring these changes back" else "Set these changes aside",
-            .amend => "Change this commit",
-            else => hint.label,
-        };
-    }
-
-    fn drawActionList(self: *App, win: Window, x: u16, top: u16, width: u16) u16 {
-        const actions = self.rowActions();
-        if (actions.len == 0) return 0;
-        var y = top;
-        for (actions) |hint| {
-            if (y >= win.height) break;
-            const danger = std.mem.eql(u8, hint.label, "delete");
-            _ = put(win, x, y, width, hint.key orelse "", .{ .fg = self.theme.accent(), .bold = true });
-            const room = width -| 5;
-            _ = put(win, x + 3, y, room, fit(self.frame_arena.allocator(), win, self.actionText(hint), room), .{
-                .fg = if (danger) self.theme.negative() else .default,
-            });
-            _ = put(win, x + width -| 1, y, 1, "›", .{ .fg = self.theme.faint() });
-            if (hint.action) |action| {
-                self.addHit(self.layout.detail_x, self.layout.detail_x + win.width, self.layout.body_top + y, action);
-            }
-            y += 1;
-        }
-        return y - top + 1;
-    }
-
     fn drawButtons(self: *App, win: Window, y: u16, origin_x: u16, origin_y: u16) u16 {
         const actions = self.rowActions();
         if (actions.len == 0) return 0;
@@ -1629,6 +1592,7 @@ pub const App = struct {
         } else {
             hints.append(arena, .{ .key = "enter", .label = "open diff", .action = .activate }) catch return &.{};
             if (self.filesAvailable()) hints.append(arena, .{ .key = "→", .label = "files", .action = .focus_files }) catch return &.{};
+            hints.appendSlice(arena, self.rowActions()) catch return &.{};
             hints.append(arena, .{ .key = "n", .label = "new branch", .action = .new_branch }) catch return &.{};
         }
         if (self.hasChanges() or self.merge.active) hints.append(arena, .{ .key = "c", .label = "commit", .action = .commit }) catch return &.{};
@@ -2250,9 +2214,8 @@ pub const App = struct {
         if (commit.kind == .changes) {
             _ = put(win, x, 0, width, "NOT COMMITTED YET", .{ .fg = self.theme.warning(), .bold = true });
             _ = put(win, x, 1, width, "Changes in your working folder.", .{ .fg = self.theme.muted() });
-            const used = self.drawActionList(win, x, 3, width);
             const details = self.details orelse return;
-            self.drawFiles(win, x, 3 + used, width, details);
+            self.drawFiles(win, x, 3, width, details);
             return;
         }
 
@@ -2263,7 +2226,7 @@ pub const App = struct {
             _ = put(win, col, 1, width -| 7, commit.hash[7..], .{ .fg = self.theme.faint() });
         }
 
-        const base = 3 + self.drawActionList(win, x, 3, width);
+        const base: u16 = 3;
         const details = self.details orelse {
             _ = put(win, x, base, width, commit.subject, .{ .bold = true });
             return;
