@@ -67,7 +67,7 @@ In Rex öffnet sich der Diff als Floating Pane über `gitte`. Außerhalb von Rex
 | `x` | diesen Branch lokal löschen |
 | `n` | neuen Branch am ausgewählten Commit anlegen und dorthin wechseln |
 
-Mit Maus oder Finger: Die Detailansicht zeigt zu jeder ausgewählten Zeile die passenden Knöpfe, zum Beispiel `switch`, `merge` und `delete` an einem Commit mit anderem Branch, `apply` und `delete` an einem Stash, `amend` am letzten Commit. `+ New branch` steht oben in der Branch-Liste. Löschen geht nur, wenn die Commits des Branches noch woanders liegen, der Branch auf dem Remote bleibt bestehen. Ein Branch, den es nur auf dem Remote gibt, wird beim Wechseln lokal angelegt. Offene Änderungen kommen mit, solange der Wechsel sie nicht überschreiben würde.
+Mit Maus oder Finger: Die Detailansicht zeigt zu jeder ausgewählten Zeile die möglichen Aktionen als Liste, zum Beispiel „Switch to main“, „Merge main into fix/login“ und „Delete main“ an einem Commit mit anderem Branch. Im schmalen Pane sind es Knöpfe an der Karte. `+ New branch` steht oben in der Branch-Liste. Löschen geht nur, wenn die Commits des Branches noch woanders liegen, der Branch auf dem Remote bleibt bestehen. Ein Branch, den es nur auf dem Remote gibt, wird beim Wechseln lokal angelegt. Offene Änderungen kommen mit, solange der Wechsel sie nicht überschreiben würde.
 
 ### Änderungen verwerfen
 

@@ -622,6 +622,43 @@ pub const App = struct {
         return list.items;
     }
 
+    fn actionText(self: *App, hint: Hint) []const u8 {
+        const arena = self.frame_arena.allocator();
+        const target = self.switchTarget() orelse "";
+        const current: []const u8 = if (self.currentWorktree()) |wt| wt.branch orelse "this commit" else "this commit";
+        const on_stash = self.commits.len > 0 and self.commits[self.selected].kind == .stash;
+        const action = hint.action orelse return hint.label;
+        return switch (action) {
+            .switch_branch => std.fmt.allocPrint(arena, "Switch to {s}", .{target}) catch hint.label,
+            .merge_branch => std.fmt.allocPrint(arena, "Merge {s} into {s}", .{ target, current }) catch hint.label,
+            .discard => if (on_stash) "Delete this stash" else std.fmt.allocPrint(arena, "Delete {s}", .{target}) catch hint.label,
+            .stash => if (on_stash) "Bring these changes back" else "Set these changes aside",
+            .amend => "Change this commit",
+            else => hint.label,
+        };
+    }
+
+    fn drawActionList(self: *App, win: Window, x: u16, top: u16, width: u16) u16 {
+        const actions = self.rowActions();
+        if (actions.len == 0) return 0;
+        var y = top;
+        for (actions) |hint| {
+            if (y >= win.height) break;
+            const danger = std.mem.eql(u8, hint.label, "delete");
+            _ = put(win, x, y, width, hint.key orelse "", .{ .fg = self.theme.accent(), .bold = true });
+            const room = width -| 5;
+            _ = put(win, x + 3, y, room, fit(self.frame_arena.allocator(), win, self.actionText(hint), room), .{
+                .fg = if (danger) self.theme.negative() else .default,
+            });
+            _ = put(win, x + width -| 1, y, 1, "›", .{ .fg = self.theme.faint() });
+            if (hint.action) |action| {
+                self.addHit(self.layout.detail_x, self.layout.detail_x + win.width, self.layout.body_top + y, action);
+            }
+            y += 1;
+        }
+        return y - top + 1;
+    }
+
     fn drawButtons(self: *App, win: Window, y: u16, origin_x: u16, origin_y: u16) u16 {
         const actions = self.rowActions();
         if (actions.len == 0) return 0;
@@ -2213,31 +2250,31 @@ pub const App = struct {
         if (commit.kind == .changes) {
             _ = put(win, x, 0, width, "NOT COMMITTED YET", .{ .fg = self.theme.warning(), .bold = true });
             _ = put(win, x, 1, width, "Changes in your working folder.", .{ .fg = self.theme.muted() });
-            _ = self.drawButtons(win, 0, self.layout.detail_x, self.layout.body_top);
+            const used = self.drawActionList(win, x, 3, width);
             const details = self.details orelse return;
-            self.drawFiles(win, x, 3, width, details);
+            self.drawFiles(win, x, 3 + used, width, details);
             return;
         }
 
         const title: []const u8 = if (commit.kind == .stash) "STASH" else "COMMIT";
         _ = put(win, x, 0, width, title, .{ .fg = self.theme.faint(), .bold = true });
-        _ = self.drawButtons(win, 0, self.layout.detail_x, self.layout.body_top);
         const col = put(win, x, 1, width, commit.short(), .{ .fg = self.theme.accent(), .bold = true });
         if (commit.hash.len > 7) {
             _ = put(win, col, 1, width -| 7, commit.hash[7..], .{ .fg = self.theme.faint() });
         }
 
+        const base = 3 + self.drawActionList(win, x, 3, width);
         const details = self.details orelse {
-            _ = put(win, x, 3, width, commit.subject, .{ .bold = true });
+            _ = put(win, x, base, width, commit.subject, .{ .bold = true });
             return;
         };
 
-        _ = put(win, x, 3, width, details.author, .{ .bold = true });
-        _ = put(win, x, 4, width, details.email, .{ .fg = self.theme.muted() });
-        _ = put(win, x, 5, width, details.date, .{ .fg = self.theme.muted() });
+        _ = put(win, x, base, width, details.author, .{ .bold = true });
+        _ = put(win, x, base + 1, width, details.email, .{ .fg = self.theme.muted() });
+        _ = put(win, x, base + 2, width, details.date, .{ .fg = self.theme.muted() });
 
         const subject, const body = std.mem.cutScalar(u8, details.message, '\n') orelse .{ details.message, "" };
-        var y: u16 = 7;
+        var y: u16 = base + 4;
         if (y >= win.height) return;
         const subject_area = win.child(.{ .x_off = x, .y_off = y, .width = width, .height = win.height - y });
         const subject_end = subject_area.print(&.{.{ .text = subject, .style = .{ .bold = true } }}, .{ .wrap = .word });
