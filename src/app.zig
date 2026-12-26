@@ -147,6 +147,7 @@ const Hit = struct {
     start: u16 = 0,
     end: u16 = 0,
     row: u16 = 0,
+    last_row: u16 = 0,
     action: Action = .quit,
 };
 
@@ -165,6 +166,7 @@ const Layout = struct {
     list_top: u16 = 0,
     list_height: u16 = 0,
     footer_row: u16 = 0,
+    footer_height: u16 = 1,
     row_step: u16 = 1,
     detail_x: u16 = 0,
     detail_width: u16 = 0,
@@ -622,16 +624,33 @@ pub const App = struct {
 
     fn drawButtons(self: *App, win: Window, y: u16, origin_x: u16, origin_y: u16) u16 {
         const actions = self.rowActions();
+        if (actions.len == 0) return 0;
+        const bg = self.theme.selection(false);
+        const spread = self.layout.compact and actions.len > 1;
+        const keys = !self.layout.compact;
+
+        const count: u16 = @intCast(actions.len);
         var total: u16 = 0;
-        for (actions) |hint| total += win.gwidth(hint.label) + 3;
-        if (actions.len == 0 or total + 1 > win.width) return 0;
-        var col = win.width - total;
+        var widest: u16 = 0;
         for (actions) |hint| {
-            const width = win.gwidth(hint.label) + 2;
+            total += win.gwidth(hint.label) + 3 + (if (keys) @as(u16, 2) else 0);
+            widest = @max(widest, win.gwidth(hint.label));
+        }
+        if (spread) {
+            if ((widest + 1) * count + 1 > win.width) return 0;
+        } else if (total + 1 > win.width) return 0;
+
+        var col: u16 = if (spread) 1 else win.width - total;
+        for (actions) |hint| {
+            const text_width = win.gwidth(hint.label) + (if (keys) @as(u16, 2) else 0);
+            const width: u16 = if (spread) (win.width - 1 - count) / count else text_width + 2;
             const danger = std.mem.eql(u8, hint.label, "delete");
-            const bg = self.theme.selection(false);
             win.child(.{ .x_off = col, .y_off = y, .width = width, .height = 1 }).fill(.{ .style = .{ .bg = bg } });
-            _ = put(win, col + 1, y, width, hint.label, .{
+            var text_x = col + (width -| text_width) / 2;
+            if (keys) {
+                text_x = put(win, text_x, y, width, hint.key orelse "", .{ .fg = self.theme.accent(), .bg = bg, .bold = true }) + 1;
+            }
+            _ = put(win, text_x, y, width, hint.label, .{
                 .fg = if (danger) self.theme.negative() else self.theme.muted(),
                 .bg = bg,
             });
@@ -1118,14 +1137,14 @@ pub const App = struct {
 
     fn hitAt(self: *const App, col: u16, row: u16) ?Action {
         for (self.hits[0..self.hit_count]) |hit| {
-            if (row == hit.row and col >= hit.start and col < hit.end) return hit.action;
+            if (row >= hit.row and row <= hit.last_row and col >= hit.start and col < hit.end) return hit.action;
         }
         return null;
     }
 
     fn addHit(self: *App, start: u16, end: u16, row: u16, action: Action) void {
         if (self.hit_count >= self.hits.len) return;
-        self.hits[self.hit_count] = .{ .start = start, .end = end, .row = row, .action = action };
+        self.hits[self.hit_count] = .{ .start = start, .end = end, .row = row, .last_row = row, .action = action };
         self.hit_count += 1;
     }
 
@@ -1146,7 +1165,7 @@ pub const App = struct {
                 .wheel_up => view.scroll(-wheel_step),
                 .wheel_down => view.scroll(wheel_step),
                 .left => if (mouse.type == .press) {
-                    if (row != self.layout.footer_row) return view.handleClick(col, row);
+                    if (row < self.layout.footer_row) return view.handleClick(col, row);
                     if (self.hitAt(col, row)) |action| return self.perform(action);
                 },
                 else => {},
@@ -1217,11 +1236,15 @@ pub const App = struct {
             return;
         }
 
+        const compact = win.width < 84;
+        const footer_height: u16 = if (compact and win.height >= 20) 3 else 1;
+        const spacer: u16 = if (footer_height == 1 and win.height >= 14) 1 else 0;
         self.layout = .{
             .body_top = 1,
-            .body_height = win.height - (if (win.height >= 14) @as(u16, 3) else 2),
-            .footer_row = win.height - 1,
-            .compact = win.width < 84,
+            .body_height = win.height - 1 - footer_height - spacer,
+            .footer_row = win.height - footer_height,
+            .footer_height = footer_height,
+            .compact = compact,
         };
         if (self.diff_view) |*view| {
             view.draw(win.child(.{ .height = self.layout.body_top + self.layout.body_height }), &self.theme, self.frame_arena.allocator());
@@ -1315,7 +1338,7 @@ pub const App = struct {
         const title: []const u8 = switch (input.kind) {
             .commit => std.fmt.allocPrint(arena, " {s} {s} ", .{
                 if (self.merge.active) "Commit the merge into" else "Commit to",
-                fit(arena, sheet, branch, inner -| (25 + summary_width)),
+                fit(arena, sheet, branch, inner -| ((if (self.merge.active) @as(u16, 25) else 13) + summary_width)),
             }) catch return,
             .branch => " New branch ",
             .amend => " Change the last commit ",
@@ -1364,6 +1387,22 @@ pub const App = struct {
             input.primary()[1..],
         }) catch return;
         const cancel_label = " Cancel ";
+        if (self.layout.compact) {
+            const half = (width - 5) / 2;
+            const cancel_x: u16 = 2;
+            const primary_x = cancel_x + half + 1;
+            sheet.child(.{ .x_off = cancel_x, .y_off = buttons_row, .width = half, .height = 1 }).fill(.{ .style = .{ .bg = self.theme.selection(false) } });
+            sheet.child(.{ .x_off = primary_x, .y_off = buttons_row, .width = half, .height = 1 }).fill(.{ .style = .{ .bg = tone } });
+            _ = put(sheet, cancel_x + (half -| sheet.gwidth(cancel_label)) / 2, buttons_row, width, cancel_label, .{ .bg = self.theme.selection(false) });
+            _ = put(sheet, primary_x + (half -| sheet.gwidth(primary_label)) / 2, buttons_row, width, primary_label, .{
+                .fg = .{ .rgb = self.theme.bg },
+                .bg = tone,
+                .bold = true,
+            });
+            self.addHit(0, primary_x, y + buttons_row, .cancel);
+            self.addHit(primary_x, width, y + buttons_row, .submit);
+            return;
+        }
         const primary_x = width -| (2 + sheet.gwidth(primary_label));
         const cancel_x = primary_x -| (1 + sheet.gwidth(cancel_label));
         const hint = std.fmt.allocPrint(arena, "enter {s}   esc cancel", .{input.primary()}) catch return;
@@ -1533,14 +1572,13 @@ pub const App = struct {
         }
 
         if (compact) {
-            if (!tiny) hints.append(arena, .{ .label = "diff", .action = .activate }) catch return &.{};
             if (write) |hint| hints.append(arena, .{ .label = hint.label, .action = hint.action }) catch return &.{};
+            if (!tiny) hints.append(arena, .{ .label = "diff", .action = .activate }) catch return &.{};
             hints.append(arena, if (self.merge.active)
                 .{ .label = "abort", .action = .abort_merge }
             else
                 .{ .label = "pull", .action = .pull }) catch return &.{};
             hints.append(arena, .{ .label = "branches", .action = .toggle_focus }) catch return &.{};
-            if (!tiny) hints.append(arena, .{ .label = "quit", .action = .quit }) catch return &.{};
             return hints.items;
         }
 
@@ -1554,7 +1592,6 @@ pub const App = struct {
         } else {
             hints.append(arena, .{ .key = "enter", .label = "open diff", .action = .activate }) catch return &.{};
             if (self.filesAvailable()) hints.append(arena, .{ .key = "→", .label = "files", .action = .focus_files }) catch return &.{};
-            hints.appendSlice(arena, self.rowActions()) catch return &.{};
             hints.append(arena, .{ .key = "n", .label = "new branch", .action = .new_branch }) catch return &.{};
         }
         if (self.hasChanges() or self.merge.active) hints.append(arena, .{ .key = "c", .label = "commit", .action = .commit }) catch return &.{};
@@ -1568,7 +1605,53 @@ pub const App = struct {
         return hints.items;
     }
 
+    fn drawTabBar(self: *App, win: Window) void {
+        const top = self.layout.footer_row;
+        const bar = win.child(.{ .y_off = top, .height = 3 });
+        const bg = self.theme.surface();
+        bar.fill(.{ .style = .{ .bg = bg } });
+
+        const hints = self.footerHints(bar.width);
+        if (hints.len > 0) {
+            const count: u16 = @intCast(hints.len);
+            const cell = bar.width / count;
+            for (hints, 0..) |hint, position| {
+                const index: u16 = @intCast(position);
+                const start = index * cell;
+                const end = if (index + 1 == count) bar.width else start + cell;
+                if (index > 0) bar.writeCell(start, 1, .{
+                    .char = .{ .grapheme = "│", .width = 1 },
+                    .style = .{ .fg = self.theme.line(), .bg = bg },
+                });
+                const lead: u16 = if (index > 0) 1 else 0;
+                const room = end - start - lead;
+                const label = fit(self.frame_arena.allocator(), bar, hint.label, room);
+                const label_x = start + lead + (room -| bar.gwidth(label)) / 2;
+                _ = put(bar, label_x, 1, room, label, .{
+                    .fg = if (index == 0) self.theme.accent() else .default,
+                    .bg = bg,
+                    .bold = index == 0,
+                });
+                const action = hint.action orelse continue;
+                if (self.hit_count >= self.hits.len) continue;
+                self.hits[self.hit_count] = .{ .start = start, .end = end, .row = top, .last_row = top + 2, .action = action };
+                self.hit_count += 1;
+            }
+        }
+
+        const text = self.message();
+        if (text.len == 0) return;
+        const room = bar.width -| 2;
+        const shown = fit(self.frame_arena.allocator(), bar, text, room);
+        _ = put(bar, 1 + (room -| bar.gwidth(shown)) / 2, 0, room, shown, .{
+            .fg = if (self.message_error) self.theme.negative() else self.theme.muted(),
+            .bg = bg,
+            .bold = self.message_error,
+        });
+    }
+
     fn drawFooter(self: *App, win: Window) void {
+        if (self.layout.footer_height == 3) return self.drawTabBar(win);
         const bar = win.child(.{ .y_off = win.height - 1, .height = 1 });
         const bg = self.theme.surface();
         bar.fill(.{ .style = .{ .bg = bg } });
@@ -1591,7 +1674,7 @@ pub const App = struct {
             });
             const action = hint.action orelse continue;
             if (self.hit_count >= self.hits.len) continue;
-            self.hits[self.hit_count] = .{ .start = start, .end = col + 1, .row = self.layout.footer_row, .action = action };
+            self.hits[self.hit_count] = .{ .start = start, .end = col + 1, .row = self.layout.footer_row, .last_row = self.layout.footer_row, .action = action };
             self.hit_count += 1;
         }
 
