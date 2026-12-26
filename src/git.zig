@@ -79,6 +79,14 @@ pub const Details = struct {
     files: []const FileChange,
 };
 
+pub const Merge = struct {
+    active: bool = false,
+    conflicts: []const []const u8 = &.{},
+};
+
+pub const diverged = "both sides changed, this needs a merge";
+pub const invalid_name = "that is not a valid branch name";
+
 pub const Outcome = struct {
     ok: bool,
     text: []const u8,
@@ -121,6 +129,64 @@ pub const Repo = struct {
 
     pub fn pull(self: Repo, arena: Allocator) Error!Outcome {
         return self.act(arena, &.{ "git", "pull", "--ff-only" });
+    }
+
+    pub fn pullMerge(self: Repo, arena: Allocator) Error!Outcome {
+        return self.act(arena, &.{ "git", "pull", "--no-rebase", "--no-edit" });
+    }
+
+    pub fn abortMerge(self: Repo, arena: Allocator) Error!Outcome {
+        return self.act(arena, &.{ "git", "merge", "--abort" });
+    }
+
+    pub fn mergeState(self: Repo, arena: Allocator) Error!Merge {
+        _ = run(arena, self.io, self.root, &.{ "git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD" }) catch |err| switch (err) {
+            error.GitFailed => return .{},
+            else => |e| return e,
+        };
+        const unmerged = try run(arena, self.io, self.root, &.{
+            "git", "diff", "--name-only", "--diff-filter=U", "-z",
+        });
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ "git", "grep", "-l", "-z", "--no-color", "-e", "^<<<<<<< ", "--" });
+        const fixed = argv.items.len;
+        var paths = std.mem.tokenizeScalar(u8, unmerged, 0);
+        while (paths.next()) |path| try argv.append(arena, path);
+        if (argv.items.len == fixed) return .{ .active = true };
+
+        const marked = try runAllowing(arena, self.io, self.root, argv.items, 1);
+        var conflicts: std.ArrayList([]const u8) = .empty;
+        var names = std.mem.tokenizeScalar(u8, marked, 0);
+        while (names.next()) |name| try conflicts.append(arena, name);
+        return .{ .active = true, .conflicts = try conflicts.toOwnedSlice(arena) };
+    }
+
+    pub fn switchTo(self: Repo, arena: Allocator, branch: []const u8) Error!Outcome {
+        if (branch.len == 0 or branch[0] == '-') return .{ .ok = false, .text = invalid_name };
+        const local = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{branch});
+        const remote = try std.fmt.allocPrint(arena, "refs/remotes/{s}", .{branch});
+        const is_local = try self.act(arena, &.{ "git", "show-ref", "--verify", "--quiet", local });
+        const is_remote = try self.act(arena, &.{ "git", "show-ref", "--verify", "--quiet", remote });
+        if (!is_local.ok and is_remote.ok) return self.act(arena, &.{ "git", "switch", "--track", branch });
+        return self.act(arena, &.{ "git", "switch", branch });
+    }
+
+    pub fn createBranch(self: Repo, arena: Allocator, branch: []const u8, start: ?[]const u8) Error!Outcome {
+        if (branch.len == 0 or branch[0] == '-') return .{ .ok = false, .text = invalid_name };
+        if (start) |point| return self.act(arena, &.{ "git", "switch", "--create", branch, point });
+        return self.act(arena, &.{ "git", "switch", "--create", branch });
+    }
+
+    pub fn discard(self: Repo, arena: Allocator, path: []const u8) Error!Outcome {
+        const spec = try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path});
+        const object = try std.fmt.allocPrint(arena, "HEAD:{s}", .{path});
+        const known = try self.act(arena, &.{ "git", "cat-file", "-e", object });
+        if (known.ok) {
+            return self.act(arena, &.{ "git", "restore", "--source=HEAD", "--staged", "--worktree", "--", spec });
+        }
+        const unstaged = try self.act(arena, &.{ "git", "rm", "--cached", "--force", "--quiet", "--ignore-unmatch", "--", spec });
+        if (!unstaged.ok) return unstaged;
+        return self.act(arena, &.{ "git", "clean", "--force", "--quiet", "--", spec });
     }
 
     fn act(self: Repo, arena: Allocator, argv: []const []const u8) Error!Outcome {
@@ -339,7 +405,22 @@ pub fn explain(output: []const u8) []const u8 {
         return "pull first, the remote is ahead";
     }
     if (std.mem.find(u8, output, "fast-forward") != null or std.mem.find(u8, output, "ivergent") != null) {
-        return "both sides changed, this needs a merge";
+        return diverged;
+    }
+    if (std.mem.find(u8, output, "Automatic merge failed") != null) {
+        return "merge stopped, fix the conflicts and commit";
+    }
+    if (std.mem.find(u8, output, "would be overwritten") != null) {
+        return "commit or discard your changes first";
+    }
+    if (std.mem.find(u8, output, "already used by worktree") != null or std.mem.find(u8, output, "already checked out") != null) {
+        return "that branch is open in another worktree";
+    }
+    if (std.mem.find(u8, output, "already exists") != null) return "a branch with that name already exists";
+    if (std.mem.find(u8, output, "not a valid branch name") != null) return invalid_name;
+    if (std.mem.find(u8, output, "invalid reference") != null) return "there is no branch with that name";
+    if (std.mem.find(u8, output, "no merge to abort") != null or std.mem.find(u8, output, "MERGE_HEAD missing") != null) {
+        return "no merge is in progress";
     }
     if (std.mem.find(u8, output, "no tracking information") != null) {
         return "nothing to pull yet, push first";
@@ -712,4 +793,24 @@ test "explain turns git output into one plain sentence" {
     );
     try testing.expectEqualStrings("unable to access the remote", explain("fatal: unable to access the remote\n"));
     try testing.expectEqualStrings("hook said no", explain("running checks\nhook said no\n"));
+}
+
+test "explain names the cases of switch, branch and merge" {
+    try testing.expectEqualStrings(
+        "commit or discard your changes first",
+        explain("error: Your local changes to the following files would be overwritten by checkout:\n\tsrc/a.ts\nAborting\n"),
+    );
+    try testing.expectEqualStrings(
+        "that branch is open in another worktree",
+        explain("fatal: 'feature/search' is already used by worktree at '/tmp/shop-search'\n"),
+    );
+    try testing.expectEqualStrings(
+        "a branch with that name already exists",
+        explain("fatal: a branch named 'main' already exists\n"),
+    );
+    try testing.expectEqualStrings(
+        "merge stopped, fix the conflicts and commit",
+        explain("CONFLICT (content): Merge conflict in src/money.ts\nAutomatic merge failed; fix conflicts and then commit the result.\n"),
+    );
+    try testing.expectEqualStrings("no merge is in progress", explain("fatal: There is no merge to abort (MERGE_HEAD missing).\n"));
 }

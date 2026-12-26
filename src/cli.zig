@@ -5,7 +5,7 @@ const gitte = @import("gitte");
 const git = gitte.git;
 const control = @import("control.zig");
 
-pub const Command = enum { status, log, branches, diff, commit, push, pull, reload, select };
+pub const Command = enum { status, log, branches, diff, commit, push, pull, @"switch", discard, abort, reload, select };
 
 const Options = struct {
     path: []const u8 = ".",
@@ -15,6 +15,8 @@ const Options = struct {
     limit: u32 = 20,
     revision: ?[]const u8 = null,
     paths: []const []const u8 = &.{},
+    create: bool = false,
+    merge: bool = false,
 };
 
 const global_options =
@@ -148,15 +150,69 @@ fn help(command: Command) []const u8 {
         \\
         ++ global_options,
         .pull =>
-        \\Pull the current branch. This only succeeds when the branch can move
-        \\forward without a merge. Otherwise nothing changes.
+        \\Pull the current branch. Without --merge this only succeeds when the
+        \\branch can move forward without a merge, otherwise nothing changes.
+        \\With --merge both sides are merged. When the merge stops at conflicts,
+        \\gitte status lists them: fix the files and run gitte commit, or run
+        \\gitte abort.
         \\
         \\Examples:
         \\  gitte pull
-        \\  gitte pull --json
+        \\  gitte pull --merge --json
         \\
         \\Usage:
         \\  gitte pull [options]
+        \\
+        \\Options:
+        \\      --merge    merge when both sides have new commits
+        \\
+        ++ global_options,
+        .@"switch" =>
+        \\Switch to a branch. A branch that exists only on a remote is created
+        \\locally and follows the remote one. With --create a new branch starts
+        \\at START, or at the current commit. Uncommitted changes come along
+        \\unless they would be overwritten.
+        \\
+        \\Examples:
+        \\  gitte switch main
+        \\  gitte switch origin/feature/search
+        \\  gitte switch -c fix/rounding
+        \\  gitte switch -c hotfix/tax v0.2.1
+        \\
+        \\Usage:
+        \\  gitte switch BRANCH [options]
+        \\  gitte switch -c BRANCH [START] [options]
+        \\
+        \\Options:
+        \\  -c, --create   create BRANCH and switch to it
+        \\
+        ++ global_options,
+        .discard =>
+        \\Throw away the uncommitted changes of the named files. A changed or
+        \\deleted file goes back to the last commit, a new file is deleted.
+        \\This cannot be undone. PATH is relative to the root of the repository,
+        \\as gitte status prints it.
+        \\
+        \\Examples:
+        \\  gitte discard src/cart.ts
+        \\  gitte discard notes/todo.md src/tax/ch.ts --json
+        \\
+        \\Usage:
+        \\  gitte discard PATH... [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .abort =>
+        \\Abort a merge that stopped at conflicts. The branch goes back to where
+        \\it was before the pull.
+        \\
+        \\Examples:
+        \\  gitte abort
+        \\  gitte abort --json
+        \\
+        \\Usage:
+        \\  gitte abort [options]
         \\
         \\Options:
         \\
@@ -234,6 +290,9 @@ pub fn run(init: std.process.Init, command: Command, args: []const [:0]const u8)
         .commit => try commit(context),
         .push => try push(context),
         .pull => try pull(context),
+        .@"switch" => try switchBranch(context),
+        .discard => try discard(context),
+        .abort => try abort(context),
         .reload => try reload(context),
         .select => try select(context),
     }
@@ -259,7 +318,11 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
             const text = value(arena, io, options.json, args, &index);
             options.limit = std.fmt.parseInt(u32, text, 10) catch
                 failWith(arena, io, options.json, "--limit needs a number");
-        } else if (command == .commit and arg.len > 0 and arg[0] != '-') {
+        } else if (command == .pull and std.mem.eql(u8, arg, "--merge")) {
+            options.merge = true;
+        } else if (command == .@"switch" and (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--create"))) {
+            options.create = true;
+        } else if ((command == .commit or command == .discard or command == .@"switch") and arg.len > 0 and arg[0] != '-') {
             paths.append(arena, arg) catch failWith(arena, io, options.json, "out of memory");
         } else if ((command == .diff or command == .select) and options.revision == null and arg.len > 0 and arg[0] != '-') {
             options.revision = arg;
@@ -289,6 +352,7 @@ fn status(context: Context) !void {
     const worktree = try context.current();
     const changes = try context.repo.changes(arena);
     const stashes = try context.repo.stashes(arena);
+    const merge = try context.repo.mergeState(arena);
 
     var text: std.ArrayList(u8) = .empty;
     try text.print(arena, "branch   {s}\n", .{worktree.branch orelse "none, detached"});
@@ -297,6 +361,8 @@ fn status(context: Context) !void {
     } else {
         try text.appendSlice(arena, "remote   no remote branch yet\n");
     }
+    if (merge.active) try text.print(arena, "merge    in progress, conflicts left: {d}\n", .{merge.conflicts.len});
+    for (merge.conflicts) |path| try text.print(arena, "  conflict  {s}\n", .{path});
     if (stashes.len > 0) try text.print(arena, "stashes  {d}\n", .{stashes.len});
     try text.print(arena, "changes  {d}\n", .{changes.files.len});
     for (changes.files) |file| try appendFile(arena, &text, file.added, file.deleted, file.path);
@@ -309,6 +375,8 @@ fn status(context: Context) !void {
         .ahead = worktree.status.ahead,
         .behind = worktree.status.behind,
         .stashes = stashes.len,
+        .merging = merge.active,
+        .conflicts = merge.conflicts,
         .changes = changes.files,
     }, text.items);
 }
@@ -397,7 +465,10 @@ fn commit(context: Context) !void {
     const arena = context.arena;
     const message = std.mem.trim(u8, context.options.message orelse "", " \t\r\n");
     if (message.len == 0) context.fail("commit needs a message, use -m MESSAGE", .{});
-    if (!try context.repo.hasChanges(arena)) context.fail("nothing to commit", .{});
+    const merge = try context.repo.mergeState(arena);
+    if (merge.conflicts.len > 0) context.fail("fix the conflicts first, {d} left, see gitte status", .{merge.conflicts.len});
+    if (merge.active and context.options.paths.len > 0) context.fail("a merge is committed as a whole, leave out the paths", .{});
+    if (!merge.active and !try context.repo.hasChanges(arena)) context.fail("nothing to commit", .{});
 
     const outcome = if (context.options.paths.len == 0)
         try context.repo.commitAll(arena, message)
@@ -429,13 +500,66 @@ fn push(context: Context) !void {
 fn pull(context: Context) !void {
     const arena = context.arena;
     const before = try context.current();
-    const outcome = try context.repo.pull(arena);
+    var outcome = try context.repo.pull(arena);
+    const needs_merge = !outcome.ok and std.mem.eql(u8, outcome.text, git.diverged);
+    if (needs_merge and context.options.merge) outcome = try context.repo.pullMerge(arena);
     _ = context.tell(.reload);
+    if (needs_merge and !context.options.merge) context.fail("{s}, run gitte pull --merge", .{outcome.text});
     if (!outcome.ok) context.fail("{s}", .{outcome.text});
     const after = try context.current();
     const moved = !std.mem.eql(u8, before.head, after.head);
     const text: []const u8 = if (moved) "pulled new commits\n" else "already up to date\n";
     try context.emit(.{ .ok = true, .updated = moved, .head = after.head }, text);
+}
+
+fn switchBranch(context: Context) !void {
+    const arena = context.arena;
+    const paths = context.options.paths;
+    if (paths.len == 0) context.fail("switch needs a branch, see gitte branches", .{});
+    if (paths.len > 2 or (paths.len == 2 and !context.options.create)) context.fail("switch takes one branch", .{});
+    const outcome = if (context.options.create)
+        try context.repo.createBranch(arena, paths[0], if (paths.len == 2) paths[1] else null)
+    else
+        try context.repo.switchTo(arena, paths[0]);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const worktree = try context.current();
+    const branch = worktree.branch orelse paths[0];
+    const text = try std.fmt.allocPrint(arena, "{s} {s}\n", .{
+        if (context.options.create) "created and switched to" else "switched to",
+        branch,
+    });
+    try context.emit(.{ .ok = true, .branch = branch, .created = context.options.create, .head = worktree.head }, text);
+}
+
+fn discard(context: Context) !void {
+    const arena = context.arena;
+    const paths = context.options.paths;
+    if (paths.len == 0) context.fail("discard needs at least one path, see gitte status", .{});
+    const changes = try context.repo.changes(arena);
+    for (paths) |path| {
+        const changed = for (changes.files) |file| {
+            if (std.mem.eql(u8, file.path, path)) break true;
+        } else false;
+        if (!changed) context.fail("{s} has no uncommitted changes", .{path});
+    }
+    for (paths) |path| {
+        const outcome = try context.repo.discard(arena, path);
+        if (!outcome.ok) {
+            _ = context.tell(.reload);
+            context.fail("{s}", .{outcome.text});
+        }
+    }
+    _ = context.tell(.reload);
+    const text = try std.fmt.allocPrint(arena, "discarded the changes of: {s}\n", .{try std.mem.join(arena, ", ", paths)});
+    try context.emit(.{ .ok = true, .discarded = paths }, text);
+}
+
+fn abort(context: Context) !void {
+    const outcome = try context.repo.abortMerge(context.arena);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    try context.emit(.{ .ok = true }, "merge aborted\n");
 }
 
 fn reload(context: Context) !void {

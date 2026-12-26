@@ -32,6 +32,9 @@ const usage =
     \\  commit         commit all uncommitted changes
     \\  push           push the current branch
     \\  pull           pull the current branch
+    \\  switch         switch to a branch or create one
+    \\  discard        throw away the changes of files
+    \\  abort          abort a merge that stopped at conflicts
     \\
     \\Control an open gitte:
     \\  reload         load the data again

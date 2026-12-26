@@ -46,6 +46,6 @@ Daraus folgt für `gitte`:
 ## Reihenfolge
 
 1. Remote-Status am Branch über die HTTP-API von GitLab und GitHub
-2. Weitere schreibende Git-Aktionen über eine Aktionspalette. Commit mit Auswahl einzelner Dateien, Push und Pull gibt es seit 2026-12-26 direkt in der Fußzeile. Es fehlen Branch wechseln und anlegen, Pull bei auseinandergelaufenen Branches, Stash und Rückgängig.
+2. Weitere schreibende Git-Aktionen. Seit 2026-12-26 gibt es Commit mit Auswahl einzelner Dateien, Push, Pull mit Merge und Konfliktanzeige, Branch wechseln und anlegen sowie Verwerfen. Es fehlen Fetch, letzten Commit korrigieren, Stash anlegen und zurückholen, Branch mergen und löschen. Bewusst nicht geplant: Rebase mit Umsortieren, Cherry-Pick, Tags anlegen, Bisect, Submodule.
 3. Steuerung von außen: Befehle ohne Oberfläche mit `--json` sowie `reload` und `select` für ein laufendes `gitte` gibt es seit 2026-12-26, siehe `docs/architecture.md`. Offen: Diff, Branch-Liste und Commit-Dialog von außen öffnen.
 4. Review-Kommentare mit Rückkanal zum Agenten

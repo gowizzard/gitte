@@ -48,7 +48,21 @@ In Rex öffnet sich der Diff als Floating Pane über `gitte`. Außerhalb von Rex
 - **Commit:** `c` öffnet unten eine Leiste für die Nachricht, `gitte` startet dafür keinen Editor. Ohne Auswahl enthält der Commit alle offenen Änderungen, auch neue Dateien. Hooks und Signaturen gelten wie in der Shell.
 - **Dateien auswählen:** In der Dateiliste der offenen Änderungen hat jede Datei ein Häkchen. Ein Tipp auf das Häkchen oder die Leertaste nimmt sie aus dem Commit heraus (`○`) oder wieder hinein (`✓`). Abgewählte Dateien bleiben unverändert liegen. Nach dem Commit sind wieder alle ausgewählt.
 - **Push:** legt beim ersten Mal den Branch auf dem Remote an und überschreibt dort nie etwas.
-- **Pull:** holt nur, wenn sich dein Branch ohne Merge vorspulen lässt. Haben sich beide Seiten geändert, meldet `gitte` das und ändert nichts.
+- **Pull:** Lässt sich dein Branch ohne Merge vorspulen, passiert das sofort. Haben beide Seiten neue Commits, fragt `gitte`, ob es mergen soll.
+- **Konflikte:** Hält der Merge an, steht das rot im Kopf, und die betroffenen Dateien tragen ein `!`. Du oder ein Agent behebt sie in den Dateien, `gitte` erkennt das an den verschwundenen Konfliktmarkern. Danach schließt `c` den Merge ab. `a` bricht ihn ab und stellt den Stand vor dem Pull wieder her.
+
+### Branches
+
+| Taste | Wirkung |
+|---|---|
+| `s` | zum Branch des ausgewählten Commits oder Listeneintrags wechseln |
+| `n` | neuen Branch am ausgewählten Commit anlegen und dorthin wechseln |
+
+Mit Maus oder Finger: Hat der ausgewählte Commit einen anderen Branch, zeigt die Detailansicht einen Knopf zum Wechseln. `+ New branch` steht oben in der Branch-Liste. Ein Branch, den es nur auf dem Remote gibt, wird beim Wechseln lokal angelegt. Offene Änderungen kommen mit, solange der Wechsel sie nicht überschreiben würde.
+
+### Änderungen verwerfen
+
+`x` in der Dateiliste der offenen Änderungen oder ein Tipp auf das `✕` am Zeilenende verwirft die Änderungen dieser Datei. Eine geänderte oder gelöschte Datei geht auf den letzten Commit zurück, eine neue Datei wird gelöscht. Das lässt sich nicht rückgängig machen, deshalb fragt `gitte` vorher nach.
 
 Fragt Git nach einem Passwort, schlägt die Aktion fehl. Die Zugangsdaten müssen aus dem SSH-Agenten oder einem Credential Helper kommen.
 
@@ -84,7 +98,10 @@ Alles, was die Oberfläche kann, gibt es auch als Befehl ohne Oberfläche. So ar
 | `gitte diff [REVISION]` | Änderungen als Patch, mit `--json` als Liste der Dateien |
 | `gitte commit -m MESSAGE [PATH...]` | alle offenen Änderungen committen, mit `PATH` nur diese Dateien |
 | `gitte push` | den aktuellen Branch pushen |
-| `gitte pull` | pullen, nur ohne Merge |
+| `gitte pull [--merge]` | pullen, mit `--merge` auch wenn beide Seiten neue Commits haben |
+| `gitte switch BRANCH` | zu einem Branch wechseln, mit `-c` einen neuen anlegen |
+| `gitte discard PATH...` | die Änderungen dieser Dateien verwerfen |
+| `gitte abort` | einen Merge abbrechen, der an Konflikten angehalten hat |
 | `gitte reload` | jedes offene `gitte` für dieses Repository lädt neu |
 | `gitte select REVISION` | jedes offene `gitte` wählt diesen Commit aus |
 
