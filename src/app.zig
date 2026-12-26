@@ -626,17 +626,14 @@ pub const App = struct {
         for (actions) |hint| total += win.gwidth(hint.label) + 3;
         if (actions.len == 0 or total + 1 > win.width) return 0;
         var col = win.width - total;
-        for (actions, 0..) |hint, index| {
+        for (actions) |hint| {
             const width = win.gwidth(hint.label) + 2;
             const danger = std.mem.eql(u8, hint.label, "delete");
-            const primary = index == 0;
-            win.child(.{ .x_off = col, .y_off = y, .width = width, .height = 1 }).fill(.{ .style = .{
-                .bg = if (primary) self.theme.accent() else self.theme.selection(false),
-            } });
+            const bg = self.theme.selection(false);
+            win.child(.{ .x_off = col, .y_off = y, .width = width, .height = 1 }).fill(.{ .style = .{ .bg = bg } });
             _ = put(win, col + 1, y, width, hint.label, .{
-                .fg = if (primary) .{ .rgb = self.theme.bg } else if (danger) self.theme.negative() else .default,
-                .bg = if (primary) self.theme.accent() else self.theme.selection(false),
-                .bold = primary,
+                .fg = if (danger) self.theme.negative() else self.theme.muted(),
+                .bg = bg,
             });
             if (hint.action) |action| self.addHit(origin_x + col, origin_x + col + width, origin_y + y, action);
             col += width + 1;
