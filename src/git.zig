@@ -479,6 +479,9 @@ pub fn withStashes(arena: Allocator, commits: []const Commit, stashes: []const C
 }
 
 pub fn explain(output: []const u8) []const u8 {
+    if (std.mem.find(u8, output, "without `workflow` scope") != null) {
+        return "the login for git may not change workflows, it lacks the workflow scope";
+    }
     if (std.mem.find(u8, output, "[rejected]") != null or std.mem.find(u8, output, "non-fast-forward") != null) {
         return "pull first, the remote is ahead";
     }
@@ -913,5 +916,12 @@ test "explain names the cases of stash and delete" {
     try testing.expectEqualStrings(
         "that branch is open in another worktree",
         explain("error: cannot delete branch 'feature/search' used by worktree at '/tmp/shop-search'\n"),
+    );
+}
+
+test "explain names a push that the token may not make" {
+    try testing.expectEqualStrings(
+        "the login for git may not change workflows, it lacks the workflow scope",
+        explain(" ! [remote rejected] main -> main (refusing to allow a Personal Access Token to create or update workflow `.github/workflows/release.yml` without `workflow` scope)\nerror: failed to push some refs\n"),
     );
 }
