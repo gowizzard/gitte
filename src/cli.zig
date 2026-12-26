@@ -1,0 +1,453 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const gitte = @import("gitte");
+const git = gitte.git;
+const control = @import("control.zig");
+
+pub const Command = enum { status, log, branches, diff, commit, push, pull, reload, select };
+
+const Options = struct {
+    path: []const u8 = ".",
+    json: bool = false,
+    help: bool = false,
+    message: ?[]const u8 = null,
+    limit: u32 = 20,
+    revision: ?[]const u8 = null,
+};
+
+const global_options =
+    \\  -C PATH        use the repository at PATH
+    \\      --json     print the result as JSON
+    \\  -h, --help     show this help
+    \\
+;
+
+pub fn find(name: []const u8) ?Command {
+    return std.meta.stringToEnum(Command, name);
+}
+
+fn help(command: Command) []const u8 {
+    return switch (command) {
+        .status =>
+        \\Print the branch, its distance to the remote and the uncommitted changes.
+        \\
+        \\Examples:
+        \\  gitte status
+        \\  gitte status --json -C ~/work/shop
+        \\
+        \\Usage:
+        \\  gitte status [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .log =>
+        \\Print the newest commits of all branches, newest first.
+        \\
+        \\Examples:
+        \\  gitte log
+        \\  gitte log -n 50 --json
+        \\
+        \\Usage:
+        \\  gitte log [options]
+        \\
+        \\Options:
+        \\  -n, --limit N  print at most N commits (default 20)
+        \\
+        ++ global_options,
+        .branches =>
+        \\Print worktrees, local branches with their distance to the remote, and
+        \\branches that exist only on a remote.
+        \\
+        \\Examples:
+        \\  gitte branches
+        \\  gitte branches --json
+        \\
+        \\Usage:
+        \\  gitte branches [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .diff =>
+        \\Print changes as a patch. Without REVISION these are the uncommitted
+        \\changes, including new files. With --json the result lists the changed
+        \\files with their added and deleted lines instead of the patch.
+        \\
+        \\Examples:
+        \\  gitte diff
+        \\  gitte diff HEAD~1
+        \\  gitte diff main..feature --json
+        \\
+        \\Usage:
+        \\  gitte diff [REVISION] [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .commit =>
+        \\Commit all uncommitted changes, including new files. Hooks and signing
+        \\apply as in the shell. No editor is started.
+        \\
+        \\Examples:
+        \\  gitte commit -m "fix: round totals to cents"
+        \\  gitte commit -m "docs: describe the release" --json
+        \\
+        \\Usage:
+        \\  gitte commit -m MESSAGE [options]
+        \\
+        \\Options:
+        \\  -m, --message MESSAGE  use MESSAGE as the commit message
+        \\
+        ++ global_options,
+        .push =>
+        \\Push the current branch. The first push creates the branch on the remote.
+        \\Nothing on the remote is ever overwritten.
+        \\
+        \\Examples:
+        \\  gitte push
+        \\  gitte push --json
+        \\
+        \\Usage:
+        \\  gitte push [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .reload =>
+        \\Tell every gitte that is open for this repository to load its data again.
+        \\commit, push and pull do this on their own.
+        \\
+        \\Examples:
+        \\  gitte reload
+        \\  gitte reload --json
+        \\
+        \\Usage:
+        \\  gitte reload [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .select =>
+        \\Tell every gitte that is open for this repository to select a commit, so
+        \\that the person looking at it sees what you mean.
+        \\
+        \\Examples:
+        \\  gitte select HEAD~2
+        \\  gitte select feature/search --json
+        \\
+        \\Usage:
+        \\  gitte select REVISION [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .pull =>
+        \\Pull the current branch. This only succeeds when the branch can move
+        \\forward without a merge. Otherwise nothing changes.
+        \\
+        \\Examples:
+        \\  gitte pull
+        \\  gitte pull --json
+        \\
+        \\Usage:
+        \\  gitte pull [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+    };
+}
+
+const Context = struct {
+    arena: Allocator,
+    io: Io,
+    options: Options,
+    repo: git.Repo,
+
+    fn fail(self: Context, comptime fmt: []const u8, args: anytype) noreturn {
+        const text = std.fmt.allocPrint(self.arena, fmt, args) catch "out of memory";
+        failWith(self.arena, self.io, self.options.json, text);
+    }
+
+    fn emit(self: Context, result: anytype, text: []const u8) !void {
+        if (!self.options.json) return print(self.io, text);
+        const json = try std.json.Stringify.valueAlloc(self.arena, result, .{ .whitespace = .indent_2 });
+        try print(self.io, json);
+        try print(self.io, "\n");
+    }
+
+    fn tell(self: Context, command: control.Command) usize {
+        const git_dir = self.repo.gitDir(self.arena) catch return 0;
+        const dir = control.directory(self.arena, git_dir) catch return 0;
+        return control.send(self.arena, self.io, dir, command) catch 0;
+    }
+
+    fn current(self: Context) !git.Worktree {
+        const worktrees = try self.repo.worktrees(self.arena);
+        for (worktrees) |worktree| {
+            if (std.mem.eql(u8, worktree.path, self.repo.root)) return worktree;
+        }
+        self.fail("{s} is not a worktree of this repository", .{self.repo.root});
+    }
+};
+
+fn failWith(arena: Allocator, io: Io, json: bool, text: []const u8) noreturn {
+    if (json) {
+        const body = std.json.Stringify.valueAlloc(arena, .{ .ok = false, .@"error" = text }, .{ .whitespace = .indent_2 }) catch "";
+        print(io, body) catch {};
+        print(io, "\n") catch {};
+    } else {
+        std.debug.print("gitte: {s}\n", .{text});
+    }
+    std.process.exit(1);
+}
+
+pub fn run(init: std.process.Init, command: Command, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const options = parse(arena, io, command, args);
+    if (options.help) return print(io, help(command));
+
+    try init.environ_map.put("GIT_TERMINAL_PROMPT", "0");
+    var repo = git.Repo.open(arena, io, options.path) catch |err| switch (err) {
+        error.NotARepository => failWith(arena, io, options.json, try std.fmt.allocPrint(
+            arena,
+            "{s} is not inside a Git repository",
+            .{options.path},
+        )),
+        else => |e| return e,
+    };
+    repo.env = init.environ_map;
+
+    const context: Context = .{ .arena = arena, .io = io, .options = options, .repo = repo };
+    switch (command) {
+        .status => try status(context),
+        .log => try log(context),
+        .branches => try branches(context),
+        .diff => try diff(context),
+        .commit => try commit(context),
+        .push => try push(context),
+        .pull => try pull(context),
+        .reload => try reload(context),
+        .select => try select(context),
+    }
+}
+
+fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8) Options {
+    var options: Options = .{};
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) options.json = true;
+    }
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        const arg: []const u8 = args[index];
+        if (std.mem.eql(u8, arg, "--json")) continue;
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            options.help = true;
+        } else if (std.mem.eql(u8, arg, "-C")) {
+            options.path = value(arena, io, options.json, args, &index);
+        } else if (command == .commit and (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--message"))) {
+            options.message = value(arena, io, options.json, args, &index);
+        } else if (command == .log and (std.mem.eql(u8, arg, "-n") or std.mem.eql(u8, arg, "--limit"))) {
+            const text = value(arena, io, options.json, args, &index);
+            options.limit = std.fmt.parseInt(u32, text, 10) catch
+                failWith(arena, io, options.json, "--limit needs a number");
+        } else if ((command == .diff or command == .select) and options.revision == null and arg.len > 0 and arg[0] != '-') {
+            options.revision = arg;
+        } else {
+            const text = std.fmt.allocPrint(arena, "unexpected argument {s}, see gitte {s} --help", .{
+                arg, @tagName(command),
+            }) catch "unexpected argument";
+            failWith(arena, io, options.json, text);
+        }
+    }
+    return options;
+}
+
+fn value(arena: Allocator, io: Io, json: bool, args: []const [:0]const u8, index: *usize) []const u8 {
+    const name = args[index.*];
+    index.* += 1;
+    if (index.* >= args.len) {
+        const text = std.fmt.allocPrint(arena, "{s} needs a value", .{name}) catch "an option needs a value";
+        failWith(arena, io, json, text);
+    }
+    return args[index.*];
+}
+
+fn status(context: Context) !void {
+    const arena = context.arena;
+    const worktree = try context.current();
+    const changes = try context.repo.changes(arena);
+    const stashes = try context.repo.stashes(arena);
+
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(arena, "branch   {s}\n", .{worktree.branch orelse "none, detached"});
+    if (worktree.status.upstream) {
+        try text.print(arena, "remote   {d} ahead, {d} behind\n", .{ worktree.status.ahead, worktree.status.behind });
+    } else {
+        try text.appendSlice(arena, "remote   no remote branch yet\n");
+    }
+    if (stashes.len > 0) try text.print(arena, "stashes  {d}\n", .{stashes.len});
+    try text.print(arena, "changes  {d}\n", .{changes.files.len});
+    for (changes.files) |file| try appendFile(arena, &text, file.added, file.deleted, file.path);
+
+    try context.emit(.{
+        .repository = context.repo.root,
+        .branch = worktree.branch,
+        .head = worktree.head,
+        .upstream = worktree.status.upstream,
+        .ahead = worktree.status.ahead,
+        .behind = worktree.status.behind,
+        .stashes = stashes.len,
+        .changes = changes.files,
+    }, text.items);
+}
+
+fn appendFile(arena: Allocator, text: *std.ArrayList(u8), added: ?u32, deleted: ?u32, path: []const u8) !void {
+    if (added) |count| {
+        try text.print(arena, "  +{d} -{d}  {s}\n", .{ count, deleted orelse 0, path });
+    } else {
+        try text.print(arena, "  binary  {s}\n", .{path});
+    }
+}
+
+fn log(context: Context) !void {
+    const arena = context.arena;
+    const commits = try context.repo.log(arena, context.options.limit);
+
+    var text: std.ArrayList(u8) = .empty;
+    for (commits) |entry| {
+        try text.print(arena, "{s}  {s}  {s}  {s}", .{ entry.short(), entry.date, entry.author, entry.subject });
+        for (entry.refs, 0..) |ref, index| {
+            try text.appendSlice(arena, if (index == 0) "  (" else ", ");
+            try text.appendSlice(arena, ref.name);
+            if (index + 1 == entry.refs.len) try text.append(arena, ')');
+        }
+        try text.append(arena, '\n');
+    }
+    try context.emit(.{ .commits = commits }, text.items);
+}
+
+fn branches(context: Context) !void {
+    const arena = context.arena;
+    const worktrees = try context.repo.worktrees(arena);
+    const local = try context.repo.branches(arena);
+    const remote_only = try context.repo.remoteBranches(arena, local);
+
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, "worktrees\n");
+    for (worktrees) |worktree| {
+        const marker: []const u8 = if (std.mem.eql(u8, worktree.path, context.repo.root)) "*" else " ";
+        try text.print(arena, "{s} {s}  {s}  {d} changes\n", .{
+            marker,
+            worktree.branch orelse worktree.head[0..@min(worktree.head.len, 7)],
+            worktree.path,
+            worktree.status.changes,
+        });
+    }
+    try text.appendSlice(arena, "\nbranches\n");
+    for (local) |branch| {
+        try text.print(arena, "{s} {s}", .{ if (branch.current) "*" else " ", branch.name });
+        if (branch.upstream.len == 0) {
+            try text.appendSlice(arena, "  local only\n");
+        } else {
+            try text.print(arena, "  {d} ahead, {d} behind {s}\n", .{ branch.ahead, branch.behind, branch.upstream });
+        }
+    }
+    if (remote_only.len > 0) try text.appendSlice(arena, "\nonly on remote\n");
+    for (remote_only) |branch| try text.print(arena, "  {s}\n", .{branch.name});
+
+    try context.emit(.{
+        .worktrees = worktrees,
+        .branches = local,
+        .remote_only = remote_only,
+    }, text.items);
+}
+
+fn diff(context: Context) !void {
+    const arena = context.arena;
+    if (context.options.revision) |revision| {
+        if (!try context.repo.isRevision(arena, revision)) {
+            context.fail("{s} is not a revision in this repository", .{revision});
+        }
+    }
+    const patch = try context.repo.patch(arena, context.options.revision);
+    if (!context.options.json) return print(context.io, patch);
+
+    const parsed = try gitte.diff.parse(arena, patch);
+    const File = struct { path: []const u8, status: gitte.diff.Status, added: u32, deleted: u32 };
+    const files = try arena.alloc(File, parsed.files.len);
+    for (parsed.files, files) |file, *out| {
+        out.* = .{ .path = file.path, .status = file.status, .added = file.added, .deleted = file.deleted };
+    }
+    try context.emit(.{ .added = parsed.added, .deleted = parsed.deleted, .files = files }, "");
+}
+
+fn commit(context: Context) !void {
+    const arena = context.arena;
+    const message = std.mem.trim(u8, context.options.message orelse "", " \t\r\n");
+    if (message.len == 0) context.fail("commit needs a message, use -m MESSAGE", .{});
+    if (!try context.repo.hasChanges(arena)) context.fail("nothing to commit", .{});
+
+    const outcome = try context.repo.commitAll(arena, message);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+
+    _ = context.tell(.reload);
+    const head = std.mem.trim(u8, try git.run(arena, context.io, context.repo.root, &.{ "git", "rev-parse", "HEAD" }), "\r\n");
+    const worktree = try context.current();
+    const text = try std.fmt.allocPrint(arena, "committed {s} on {s}\n", .{
+        head[0..@min(head.len, 7)],
+        worktree.branch orelse "a detached commit",
+    });
+    try context.emit(.{ .ok = true, .commit = head, .branch = worktree.branch, .message = message }, text);
+}
+
+fn push(context: Context) !void {
+    const arena = context.arena;
+    const worktree = try context.current();
+    const branch = worktree.branch orelse context.fail("switch to a branch before pushing", .{});
+    const outcome = try context.repo.push(arena, branch, worktree.status.upstream);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const text = try std.fmt.allocPrint(arena, "pushed {s}\n", .{branch});
+    try context.emit(.{ .ok = true, .branch = branch }, text);
+}
+
+fn pull(context: Context) !void {
+    const arena = context.arena;
+    const before = try context.current();
+    const outcome = try context.repo.pull(arena);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const after = try context.current();
+    const moved = !std.mem.eql(u8, before.head, after.head);
+    const text: []const u8 = if (moved) "pulled new commits\n" else "already up to date\n";
+    try context.emit(.{ .ok = true, .updated = moved, .head = after.head }, text);
+}
+
+fn reload(context: Context) !void {
+    const count = context.tell(.reload);
+    if (count == 0) context.fail("no gitte is open for this repository", .{});
+    const text = try std.fmt.allocPrint(context.arena, "reloaded {d} open gitte\n", .{count});
+    try context.emit(.{ .ok = true, .instances = count }, text);
+}
+
+fn select(context: Context) !void {
+    const arena = context.arena;
+    const revision = context.options.revision orelse context.fail("select needs a revision, for example HEAD~1", .{});
+    const hash = try context.repo.resolve(arena, revision) orelse
+        context.fail("{s} is not a revision in this repository", .{revision});
+    const count = context.tell(.{ .select = hash });
+    if (count == 0) context.fail("no gitte is open for this repository", .{});
+    const text = try std.fmt.allocPrint(arena, "selected {s} in {d} open gitte\n", .{ hash[0..@min(hash.len, 7)], count });
+    try context.emit(.{ .ok = true, .commit = hash, .instances = count }, text);
+}
+
+pub fn print(io: Io, text: []const u8) !void {
+    var buffer: [4096]u8 = undefined;
+    var writer: Io.File.Writer = .initStreaming(.stdout(), io, &buffer);
+    try writer.interface.writeAll(text);
+    try writer.interface.flush();
+}

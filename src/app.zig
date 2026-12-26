@@ -9,6 +9,7 @@ const Rex = @import("rex.zig").Rex;
 const Theme = @import("theme.zig").Theme;
 const DiffView = @import("diff_view.zig").DiffView;
 const ui = @import("ui.zig");
+const control = @import("control.zig");
 const put = ui.put;
 const fit = ui.fit;
 const tailFit = ui.tailFit;
@@ -30,6 +31,7 @@ const Event = union(enum) {
     mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
     color_report: Color.Report,
+    control,
 };
 
 const Focus = enum { sidebar, graph, files };
@@ -165,6 +167,8 @@ pub const App = struct {
     message_len: usize = 0,
     message_error: bool = false,
 
+    inbox: []const u8 = "",
+
     vx: *vaxis.Vaxis = undefined,
     tty: *vaxis.Tty = undefined,
     loop: *vaxis.Loop(Event) = undefined,
@@ -223,6 +227,26 @@ pub const App = struct {
         try self.enterScreen();
         defer self.reportStatus(null);
 
+        var watcher: ?std.Io.Future(void) = null;
+        var control_dir: []const u8 = "";
+        const process_id: u32 = @intCast(std.c.getpid());
+        if (self.start == .browse) listen: {
+            const arena = self.diff_arena.allocator();
+            const git_dir = self.repo.gitDir(arena) catch break :listen;
+            control_dir = self.gpa.dupe(u8, control.directory(arena, git_dir) catch break :listen) catch break :listen;
+            control.register(arena, self.io, control_dir, process_id) catch break :listen;
+            self.inbox = self.gpa.dupe(u8, control.inboxPath(arena, control_dir, process_id) catch break :listen) catch break :listen;
+            watcher = self.io.concurrent(control.watch, .{ self.io, self.inbox, @as(*anyopaque, self), App.wake }) catch null;
+        }
+        defer {
+            if (watcher) |*task| task.cancel(self.io);
+            if (control_dir.len > 0) {
+                control.unregister(self.frame_arena.allocator(), self.io, control_dir, process_id);
+                self.gpa.free(control_dir);
+            }
+            if (self.inbox.len > 0) self.gpa.free(self.inbox);
+        }
+
         self.reportStatus(.working);
         switch (self.start) {
             .browse => try self.reload(),
@@ -241,6 +265,28 @@ pub const App = struct {
             try vx.render(tty.writer());
         }
         self.rex.close(self.frame_arena.allocator());
+    }
+
+    fn wake(context: *anyopaque) void {
+        const self: *App = @ptrCast(@alignCast(context));
+        _ = self.loop.tryPostEvent(.control) catch {};
+    }
+
+    fn handleControl(self: *App) !void {
+        if (self.inbox.len == 0) return;
+        const command = control.take(self.frame_arena.allocator(), self.io, self.inbox) orelse return;
+        switch (command) {
+            .reload => try self.reload(),
+            .select => |hash| {
+                try self.reload();
+                if (self.findCommit(hash)) |index| {
+                    self.selected = index;
+                    self.focus = .graph;
+                } else {
+                    self.setMessage("that commit is outside the loaded history", .{});
+                }
+            },
+        }
     }
 
     fn enterScreen(self: *App) !void {
@@ -418,6 +464,7 @@ pub const App = struct {
             .color_report => |report| if (report.kind == .bg) self.theme.setBackground(report.value),
             .key_press => |key| try self.handleKey(key),
             .mouse => |mouse| try self.handleMouse(mouse),
+            .control => try self.handleControl(),
         }
     }
 
@@ -585,7 +632,7 @@ pub const App = struct {
             &.{ exe, "show", "--here", "--file", number, hash }
         else
             &.{ exe, "show", "--here", "--file", number };
-        const placement: @import("rex.zig").Placement = if (self.layout.compact) .float_full else .split;
+        const placement: @import("rex.zig").Placement = if (self.layout.compact) .float_full else .float;
         self.rex.open(arena, placement, self.repo.root, label, command) catch {
             try self.showDiff(target, file);
         };
@@ -734,7 +781,27 @@ pub const App = struct {
         const arena = self.frame_arena.allocator();
         const roomy = win.height >= 13;
         const width: u16 = @min(win.width - 2, 64);
-        const height: u16 = if (roomy) 9 else 5;
+        const inner = width - 4;
+        const room = inner -| 2;
+
+        var starts: [3]usize = @splat(0);
+        var line_count: usize = 1;
+        var offset: usize = 0;
+        while (room > 0 and offset < input.len) {
+            const len = ui.wrapEnd(win, input.buf[offset..input.len], room);
+            if (len == 0 or offset + len >= input.len) break;
+            offset += len;
+            if (line_count < starts.len) {
+                starts[line_count] = offset;
+                line_count += 1;
+            } else {
+                starts[0] = starts[1];
+                starts[1] = starts[2];
+                starts[2] = offset;
+            }
+        }
+        const field_rows: u16 = if (roomy) @intCast(line_count) else 1;
+        const height: u16 = (if (roomy) @as(u16, 8) else 4) + field_rows;
         const x = (win.width - width) / 2;
         const y: u16 = if (roomy) @max(self.layout.body_top + 1, (win.height -| height) / 3) else self.layout.body_top;
         const box = win.child(.{ .x_off = x, .y_off = y, .width = width, .height = height });
@@ -759,7 +826,6 @@ pub const App = struct {
 
         const current = self.currentWorktree();
         const branch: []const u8 = if (current) |wt| wt.branch orelse "this commit" else "this folder";
-        const inner = width - 4;
         const title = std.fmt.allocPrint(arena, " Commit to {s} ", .{fit(arena, box, branch, inner -| 13)}) catch return;
         _ = put(box, 2, 0, inner, title, .{ .fg = self.theme.accent(), .bg = bg, .bold = true });
 
@@ -776,19 +842,21 @@ pub const App = struct {
         }
 
         const field_bg = self.theme.selection(true);
-        box.child(.{ .x_off = 2, .y_off = line, .width = inner, .height = 1 }).fill(.{ .style = .{ .bg = field_bg } });
-        const room = inner -| 2;
-        var view = input.text();
-        while (view.len > 0 and box.gwidth(view) > room) {
-            const step = std.unicode.utf8ByteSequenceLength(view[0]) catch 1;
-            view = view[@min(step, view.len)..];
-        }
-        if (view.len == 0) {
+        box.child(.{ .x_off = 2, .y_off = line, .width = inner, .height = field_rows }).fill(.{ .style = .{ .bg = field_bg } });
+        if (input.len == 0) {
             _ = put(box, 3, line, room, fit(arena, box, "What did you change?", room), .{ .fg = self.theme.faint(), .bg = field_bg });
             box.showCursor(3, line);
         } else {
-            const shown = arena.dupe(u8, view) catch return;
-            box.showCursor(put(box, 3, line, room, shown, .{ .bg = field_bg }), line);
+            const text = arena.dupe(u8, input.text()) catch return;
+            const first: usize = line_count - field_rows;
+            var shown: u16 = 0;
+            while (shown < field_rows) : (shown += 1) {
+                const index = first + shown;
+                const from = starts[index];
+                const to = if (index + 1 < line_count) starts[index + 1] else text.len;
+                const end = put(box, 3, line + shown, room, text[from..to], .{ .bg = field_bg });
+                if (index + 1 == line_count) box.showCursor(@min(end, 3 + room), line + shown);
+            }
         }
 
         const buttons_row = height - 2;

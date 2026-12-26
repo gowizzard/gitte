@@ -21,7 +21,7 @@ Stand 2026-12-26, aus READMEs und Dokumentation von lazygit, gitui, tig, mdiff, 
 | Agenten-Tools können kaum Git (Rebase, Stash, Push) | fehlt |
 | Worktree-Status zeigt fast nur gitpane | vorhanden |
 | Rückkanal zum Agenten meist nur über die Zwischenablage | fehlt |
-| lazygit, gitui und tig sind nicht von außen steuerbar | nur `gitte show` |
+| lazygit, gitui und tig sind nicht von außen steuerbar | Befehle mit `--json`, dazu `reload` und `select` für ein laufendes `gitte` |
 | GitLab-MR und Pipeline-Status zeigt kein Git-Client | fehlt |
 | kein Agenten-Tool äußert sich zu kleinen Terminals | vorhanden |
 | Agenten-Dashboards verlangen tmux | Rex optional |
@@ -47,5 +47,5 @@ Daraus folgt für `gitte`:
 
 1. Remote-Status am Branch über die HTTP-API von GitLab und GitHub
 2. Weitere schreibende Git-Aktionen über eine Aktionspalette. Commit, Push und Pull gibt es seit 2026-12-26 direkt in der Fußzeile. Es fehlen Branch wechseln und anlegen, Pull bei auseinandergelaufenen Branches, Auswahl einzelner Dateien für den Commit, Stash und Rückgängig.
-3. Steuerung von außen und Zustand als JSON
+3. Steuerung von außen: Befehle ohne Oberfläche mit `--json` sowie `reload` und `select` für ein laufendes `gitte` gibt es seit 2026-12-26, siehe `docs/architecture.md`. Offen: Diff, Branch-Liste und Commit-Dialog von außen öffnen.
 4. Review-Kommentare mit Rückkanal zum Agenten

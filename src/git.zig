@@ -5,7 +5,7 @@ const Io = std.Io;
 pub const field_sep = "\x1f";
 pub const record_sep = "\x1e";
 
-pub const log_format = "--format=%H%x1f%P%x1f%an%x1f%ar%x1f%D%x1f%s%x1e";
+pub const log_format = "--format=%H%x1f%P%x1f%an%x1f%ar%x1f%aI%x1f%D%x1f%s%x1e";
 pub const show_format = "--format=%an%x1f%ae%x1f%ad%x1f%B%x1e";
 
 pub const Error = error{ GitFailed, NotARepository } || Allocator.Error || std.process.RunError;
@@ -15,6 +15,7 @@ pub const Commit = struct {
     parents: []const []const u8,
     author: []const u8,
     age: []const u8,
+    date: []const u8 = "",
     refs: []const Ref,
     subject: []const u8,
     kind: Kind = .commit,
@@ -142,6 +143,23 @@ pub const Repo = struct {
             else => |e| return e,
         };
         return parseLog(arena, out);
+    }
+
+    pub fn gitDir(self: Repo, arena: Allocator) Error![]const u8 {
+        const out = try run(arena, self.io, self.root, &.{ "git", "rev-parse", "--absolute-git-dir" });
+        return std.mem.trim(u8, out, "\r\n");
+    }
+
+    pub fn resolve(self: Repo, arena: Allocator, revision: []const u8) Error!?[]const u8 {
+        if (revision.len == 0 or revision[0] == '-') return null;
+        const commit = try std.fmt.allocPrint(arena, "{s}^{{commit}}", .{revision});
+        const out = run(arena, self.io, self.root, &.{
+            "git", "rev-parse", "--verify", "--quiet", "--end-of-options", commit,
+        }) catch |err| switch (err) {
+            error.GitFailed => return null,
+            else => |e| return e,
+        };
+        return std.mem.trim(u8, out, "\r\n");
     }
 
     pub fn worktrees(self: Repo, arena: Allocator) Error![]Worktree {
@@ -363,6 +381,7 @@ pub fn parseLog(arena: Allocator, bytes: []const u8) Allocator.Error![]Commit {
         const parents_raw = fields.next() orelse continue;
         const author = fields.next() orelse continue;
         const age = fields.next() orelse continue;
+        const date = fields.next() orelse continue;
         const refs_raw = fields.next() orelse continue;
         const subject = fields.rest();
 
@@ -375,6 +394,7 @@ pub fn parseLog(arena: Allocator, bytes: []const u8) Allocator.Error![]Commit {
             .parents = try parents.toOwnedSlice(arena),
             .author = author,
             .age = std.mem.cutSuffix(u8, age, " ago") orelse age,
+            .date = date,
             .refs = try parseRefs(arena, refs_raw),
             .subject = subject,
         });
@@ -535,10 +555,10 @@ test "parseLog reads commits with parents and refs" {
     const arena = arena_state.allocator();
 
     const bytes =
-        "c3\x1fc2 c1\x1fAda\x1f2 hours ago\x1fHEAD -> refs/heads/main, refs/remotes/gitlab/main, tag: refs/tags/v1.0, refs/stash\x1fMerge feature\x1e\n" ++
-        "c2\x1fc0\x1fGrace\x1f3 days ago\x1frefs/heads/origin/login\x1fAdd login\x1e\n" ++
-        "c1\x1fc0\x1fAda\x1f4 days ago\x1f\x1fFix typo\x1e\n" ++
-        "c0\x1f\x1fAda\x1f5 days ago\x1f\x1fInitial commit\x1e\n";
+        "c3\x1fc2 c1\x1fAda\x1f2 hours ago\x1f2026-12-01T10:00:00+01:00\x1fHEAD -> refs/heads/main, refs/remotes/gitlab/main, tag: refs/tags/v1.0, refs/stash\x1fMerge feature\x1e\n" ++
+        "c2\x1fc0\x1fGrace\x1f3 days ago\x1f2026-11-28T10:00:00+01:00\x1frefs/heads/origin/login\x1fAdd login\x1e\n" ++
+        "c1\x1fc0\x1fAda\x1f4 days ago\x1f2026-11-27T10:00:00+01:00\x1f\x1fFix typo\x1e\n" ++
+        "c0\x1f\x1fAda\x1f5 days ago\x1f2026-11-26T10:00:00+01:00\x1f\x1fInitial commit\x1e\n";
     const commits = try parseLog(arena, bytes);
 
     try testing.expectEqual(4, commits.len);
@@ -546,6 +566,7 @@ test "parseLog reads commits with parents and refs" {
     try testing.expectEqual(2, commits[0].parents.len);
     try testing.expectEqualStrings("c1", commits[0].parents[1]);
     try testing.expectEqualStrings("2 hours", commits[0].age);
+    try testing.expectEqualStrings("2026-12-01T10:00:00+01:00", commits[0].date);
     try testing.expectEqual(3, commits[0].refs.len);
     try testing.expect(commits[0].refs[0].head);
     try testing.expectEqualStrings("main", commits[0].refs[0].name);

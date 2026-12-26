@@ -603,7 +603,7 @@ jobs:
       - run: npm test
 EOF
 edit README.md -e 's/^- Taxes for twelve countries$/- Taxes for twelve countries, tested on every push/'
-commit 8 -m "chore: run the tests on every push"
+commit 1 -m "chore: run the tests on every push"
 
 git checkout -q main
 ada

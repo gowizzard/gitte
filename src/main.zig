@@ -4,6 +4,7 @@ const gitte = @import("gitte");
 const app_module = @import("app.zig");
 const App = app_module.App;
 const Rex = @import("rex.zig").Rex;
+const cli = @import("cli.zig");
 
 pub const panic = vaxis.Panic;
 
@@ -11,15 +12,35 @@ const version = "0.1.0";
 const show_label = "gitte show: ";
 
 const usage =
-    \\Usage:
-    \\  gitte [PATH]             browse the commit graph, worktrees and branches
-    \\  gitte show [REVISION]    show changes; inside Rex they open in a floating pane
+    \\A simple Git client for the terminal.
     \\
-    \\gitte show without REVISION shows the uncommitted changes. REVISION is a
-    \\commit such as HEAD~1 or a range such as main..feature.
+    \\Usage:
+    \\  gitte [PATH]
+    \\  gitte COMMAND [options]
+    \\
+    \\Interface:
+    \\  gitte [PATH]   browse the commit graph, review changes, commit, push and pull
+    \\  show           show changes to a person; inside Rex they open in a floating pane
+    \\
+    \\Read:
+    \\  status         print the branch, its distance to the remote and the changes
+    \\  log            print the newest commits
+    \\  branches       print worktrees and branches
+    \\  diff           print changes as a patch
+    \\
+    \\Write:
+    \\  commit         commit all uncommitted changes
+    \\  push           push the current branch
+    \\  pull           pull the current branch
+    \\
+    \\Control an open gitte:
+    \\  reload         load the data again
+    \\  select         select a commit
+    \\
+    \\Every command takes -C PATH, --json and --help. With --json a failed
+    \\command prints {"ok": false, "error": "..."} and exits with status 1.
     \\
     \\Options:
-    \\  -C PATH        use the repository at PATH (gitte show)
     \\  -h, --help     show this help
     \\  -v, --version  show the version
     \\
@@ -29,6 +50,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const rest = args[1..];
     if (rest.len > 0 and std.mem.eql(u8, rest[0], "show")) return show(init, rest[1..]);
+    if (rest.len > 0) {
+        if (cli.find(rest[0])) |command| return cli.run(init, command, rest[1..]);
+    }
 
     var path: []const u8 = ".";
     for (rest) |arg| {
@@ -119,6 +143,8 @@ fn print(io: std.Io, text: []const u8) !void {
 }
 
 test {
+    _ = @import("cli.zig");
+    _ = @import("control.zig");
     _ = @import("rex.zig");
     _ = @import("theme.zig");
     _ = @import("ui.zig");

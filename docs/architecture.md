@@ -13,7 +13,9 @@
 | `src/ui.zig` | Hilfen zum Schreiben und Kürzen von Text | libvaxis |
 | `src/diff_view.zig` | Diff-Ansicht: eine Datei zur Zeit, daneben Commit und Dateiliste | libvaxis |
 | `src/app.zig` | Zustand, Eingabe und Zeichnen | alles |
-| `src/main.zig` | Argumente, Unterbefehl `show` | alles |
+| `src/cli.zig` | Befehle ohne Oberfläche: `status`, `log`, `branches`, `diff`, `commit`, `push`, `pull` | `gitte`, kein libvaxis |
+| `src/control.zig` | Kanal zu einem laufenden `gitte`: anmelden, Nachricht senden, Nachricht abholen | nur `std` |
+| `src/main.zig` | Argumente, Unterbefehl `show`, Verteilung auf `cli.zig` | alles |
 
 ## Graph-Layout
 
@@ -60,6 +62,30 @@ Commit, Push und Pull laufen über `git.Repo.act`. Die Funktion liefert statt ei
 
 Anklickbare Flächen stehen in `App.hits` mit Zeile und Spalten. Die Fußzeile und der Commit-Dialog tragen sich dort beim Zeichnen ein.
 
+## Befehle ohne Oberfläche
+
+Jede Aktion der Oberfläche gibt es auch als Befehl, damit Agenten ohne Pane arbeiten können. Oberfläche und Befehle rufen dieselben Funktionen in `git.zig` auf, deshalb gelten überall dieselben Regeln und Fehlersätze.
+
+Der Aufbau folgt der `rex`-CLI (geprüft am 2026-12-26 mit Rex 1.0.1): Befehle nach Lesen und Schreiben gruppiert, je Befehl eine Hilfe mit Beschreibung, Beispielen, Aufruf und Optionen, `--json` für Maschinen. Ghostty war auf dem Rechner nicht installiert und wurde nicht verglichen.
+
+- Ohne `--json` ist die Ausgabe Text für Menschen und kein stabiles Format. Mit `--json` sind die Feldnamen die Schnittstelle, sie entsprechen den Strukturen in `git.zig`. Wer dort ein Feld umbenennt, ändert die Schnittstelle.
+- Ein Fehler endet mit Exit-Code 1. Ohne `--json` steht `gitte: <Satz>` auf stderr, mit `--json` steht `{"ok": false, "error": "<Satz>"}` auf stdout.
+- Schreibende Befehle antworten mit `"ok": true` und dem, was sich geändert hat.
+- Ein Argument, das kein Befehl ist, gilt als Pfad für die Oberfläche. Ein Ordner, der wie ein Befehl heißt, braucht deshalb `./status`.
+
+## Ein laufendes gitte steuern
+
+`gitte reload` und `gitte select REVISION` wirken auf jede Oberfläche, die für dasselbe Repository offen ist. `commit`, `push` und `pull` senden danach von selbst `reload`.
+
+Der Kanal besteht aus Dateien im Ordner `gitte` des Git-Verzeichnisses (`git rev-parse --absolute-git-dir`), also je Worktree getrennt und nie im Arbeitsverzeichnis sichtbar:
+
+- Die Oberfläche legt beim Start `<pid>.open` an und löscht die Datei beim Beenden.
+- Ein Befehl schreibt für jede `.open`-Datei `<pid>.draft` und benennt sie in `<pid>.inbox` um, damit die Oberfläche nie eine halbe Nachricht liest. Der Inhalt ist eine Zeile: `reload` oder `select <hash>`.
+- Die Oberfläche prüft alle 100 ms, ob ihre `.inbox` existiert, liest sie, löscht sie und führt die Nachricht aus. Das Löschen ist die Empfangsbestätigung.
+- Der Befehl wartet bis zu 1,5 Sekunden darauf. Bleibt die Datei liegen, ist der Prozess tot, und der Befehl räumt dessen Dateien weg. `instances` in der Antwort zählt nur bestätigte Empfänger.
+
+Dateien statt Socket, weil `git` das einzige fremde Programm bleibt, kein Port und kein Pfad außerhalb des Repositorys nötig ist und der Kanal ohne Rex funktioniert. `select` löst die Revision vor dem Senden in einen Hash auf, die Oberfläche bekommt nie freie Eingaben.
+
 ## Diff
 
 `gitte` zeigt Diffs selbst an und ruft keinen Pager auf. `git.Repo.patch` liefert den Text: für eine Revision `git show --format= --diff-merges=first-parent`, damit auch ein Merge-Commit seine Änderungen zeigt, für einen Bereich `git diff`, für die offenen Änderungen `git diff HEAD` plus je unverfolgter Datei `git diff --no-index /dev/null <file>`.
@@ -67,7 +93,7 @@ Anklickbare Flächen stehen in `App.hits` mit Zeile und Spalten. Die Fußzeile u
 Dieselbe Ansicht läuft auf drei Wegen:
 
 - ohne Rex im selben Terminal, über der Graph-Ansicht
-- in Rex als eigener Prozess `gitte show --here <revision>` in einem Split oder Floating Pane
+- in Rex als eigener Prozess `gitte show --here <revision>` in einem Floating Pane
 - ist stdout kein Terminal, gibt `gitte show` den Patch als Text aus
 
 Die Ansicht folgt GitKraken: immer eine Datei, links alte und neue Zeilennummer, hinzugefügte Zeilen grün und entfernte rot hinterlegt. Ab 100 Spalten steht rechts eine Spalte mit Commit, Autor und der anklickbaren Dateiliste. Darunter entfällt sie, und ein Zähler wie `2/13` zeigt die Position. Unter 72 Spalten gibt es nur eine Zeilennummer, unter 34 keine. Rohe Git-Zeilen wie `index`, `---` oder `@@ -1,2 +1,3 @@` erscheinen nicht, weil sie nur versteht, wer Patches lesen kann.

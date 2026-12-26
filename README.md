@@ -35,7 +35,7 @@ Ohne `PATH` nimmt `gitte` das Repository des aktuellen Verzeichnisses. Beim Star
 
 Die Diff-Ansicht zeigt eine Datei zur Zeit mit Zeilennummern, auf breiten Bildschirmen daneben den Commit und die Liste der geänderten Dateien. `↑` und `↓` blättern, `←` und `→` wechseln die Datei, `q` schließt die Ansicht.
 
-In Rex öffnet sich der Diff als Split neben `gitte`, in der schmalen Ansicht als Floating Pane. Außerhalb von Rex erscheint er im selben Terminal.
+In Rex öffnet sich der Diff als Floating Pane über `gitte`. Außerhalb von Rex erscheint er im selben Terminal.
 
 ### Committen, pushen, pullen
 
@@ -70,6 +70,40 @@ gitte show [REVISION] [-C PATH]
 | `gitte show main..feature` | den Unterschied zwischen zwei Ständen |
 
 In einem Rex-Pane öffnet der Befehl die Änderungen in einem Floating Pane im selben Fenster und kehrt sofort zurück. So kann ein Agent dir zeigen, was er geändert hat. Ein weiterer Aufruf ersetzt das vorige Floating Pane. Eine unbekannte Revision meldet der Befehl mit Exit-Code 1, ohne etwas zu öffnen. Außerhalb von Rex zeigt er sie im selben Terminal, und wenn die Ausgabe umgeleitet ist, gibt er den Patch als Text aus.
+
+### Befehle für Agenten und Skripte
+
+Alles, was die Oberfläche kann, gibt es auch als Befehl ohne Oberfläche. So arbeitet ein Agent direkt mit `gitte`, ohne ein Pane zu öffnen.
+
+| Befehl | Wirkung |
+|---|---|
+| `gitte status` | Branch, Abstand zum Remote und offene Änderungen |
+| `gitte log [-n N]` | die neuesten Commits aller Branches, ohne `-n` 20 |
+| `gitte branches` | Worktrees, Branches und Branches, die es nur auf dem Remote gibt |
+| `gitte diff [REVISION]` | Änderungen als Patch, mit `--json` als Liste der Dateien |
+| `gitte commit -m MESSAGE` | alle offenen Änderungen committen |
+| `gitte push` | den aktuellen Branch pushen |
+| `gitte pull` | pullen, nur ohne Merge |
+| `gitte reload` | jedes offene `gitte` für dieses Repository lädt neu |
+| `gitte select REVISION` | jedes offene `gitte` wählt diesen Commit aus |
+
+Jeder Befehl nimmt `-C PATH`, `--json` und `--help`. Ohne `--json` ist die Ausgabe für Menschen gedacht. Schlägt ein Befehl fehl, endet er mit Exit-Code 1: ohne `--json` steht der Grund auf stderr, mit `--json` auf stdout.
+
+```sh
+gitte status --json
+gitte commit -m "fix: round totals to cents" --json
+```
+
+```json
+{
+  "ok": false,
+  "error": "pull first, the remote is ahead"
+}
+```
+
+Ein offenes `gitte` lädt nach `gitte commit`, `gitte push` und `gitte pull` von selbst neu. Mit `gitte select` zeigt ein Agent dir im Graph, welchen Commit er meint.
+
+`gitte show` bleibt der Befehl, mit dem ein Agent einem Menschen etwas zeigt. `gitte diff` ist der, mit dem er selbst liest.
 
 ## Entwicklung
 
