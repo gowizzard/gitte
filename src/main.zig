@@ -1,0 +1,126 @@
+const std = @import("std");
+const vaxis = @import("vaxis");
+const gitte = @import("gitte");
+const app_module = @import("app.zig");
+const App = app_module.App;
+const Rex = @import("rex.zig").Rex;
+
+pub const panic = vaxis.Panic;
+
+const version = "0.1.0";
+const show_label = "gitte show: ";
+
+const usage =
+    \\Usage:
+    \\  gitte [PATH]             browse the commit graph, worktrees and branches
+    \\  gitte show [REVISION]    show changes; inside Rex they open in a floating pane
+    \\
+    \\gitte show without REVISION shows the uncommitted changes. REVISION is a
+    \\commit such as HEAD~1 or a range such as main..feature.
+    \\
+    \\Options:
+    \\  -C PATH        use the repository at PATH (gitte show)
+    \\  -h, --help     show this help
+    \\  -v, --version  show the version
+    \\
+;
+
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const rest = args[1..];
+    if (rest.len > 0 and std.mem.eql(u8, rest[0], "show")) return show(init, rest[1..]);
+
+    var path: []const u8 = ".";
+    for (rest) |arg| {
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            return print(init.io, usage);
+        } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) {
+            return print(init.io, "gitte " ++ version ++ "\n");
+        } else {
+            path = arg;
+        }
+    }
+    try runApp(init, path, .browse);
+}
+
+fn runApp(init: std.process.Init, path: []const u8, start: app_module.Start) !void {
+    var app = App.init(init.gpa, init.io, init.environ_map, path, start) catch |err| switch (err) {
+        error.NotARepository => fail("{s} is not inside a Git repository", .{path}),
+        else => |e| return e,
+    };
+    defer app.deinit();
+    try app.run();
+}
+
+fn show(init: std.process.Init, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    var path: []const u8 = ".";
+    var target: ?[]const u8 = null;
+    var here = false;
+    var file: usize = 0;
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+        if (std.mem.eql(u8, arg, "-C")) {
+            index += 1;
+            if (index >= args.len) fail("-C needs a path", .{});
+            path = args[index];
+        } else if (std.mem.eql(u8, arg, "--here")) {
+            here = true;
+        } else if (std.mem.eql(u8, arg, "--file")) {
+            index += 1;
+            if (index >= args.len) fail("--file needs a number", .{});
+            file = std.fmt.parseInt(usize, args[index], 10) catch fail("--file needs a number", .{});
+        } else if (target == null) {
+            target = arg;
+        } else {
+            fail("unexpected argument {s}", .{arg});
+        }
+    }
+
+    const repo = gitte.git.Repo.open(arena, init.io, path) catch |err| switch (err) {
+        error.NotARepository => fail("{s} is not inside a Git repository", .{path}),
+        else => |e| return e,
+    };
+    if (target) |revision| {
+        if (!try repo.isRevision(arena, revision)) fail("{s} is not a revision in this repository", .{revision});
+    } else if (!try repo.hasChanges(arena)) {
+        return print(init.io, "gitte: no uncommitted changes\n");
+    }
+
+    var rex: Rex = .init(init.io, init.environ_map);
+    if (rex.available() and !here) {
+        const exe = try std.process.executablePathAlloc(init.io, arena);
+        var command: std.ArrayList([]const u8) = .empty;
+        try command.appendSlice(arena, &.{ exe, "show", "--here" });
+        if (target) |revision| try command.append(arena, revision);
+
+        const label = try std.fmt.allocPrint(arena, show_label ++ "{s}", .{target orelse "uncommitted changes"});
+        rex.closeLabeled(arena, show_label);
+        rex.open(arena, .float, repo.root, label, command.items) catch fail("rex could not open the floating pane", .{});
+        return print(init.io, "gitte: opened the changes in a floating pane\n");
+    }
+
+    const interactive = std.Io.File.stdout().isTty(init.io) catch false;
+    if (interactive) return runApp(init, repo.root, .{ .diff = .{ .target = target, .file = file } });
+    return print(init.io, try repo.patch(arena, target));
+}
+
+fn fail(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("gitte: " ++ fmt ++ "\n", args);
+    std.process.exit(1);
+}
+
+fn print(io: std.Io, text: []const u8) !void {
+    var buffer: [4096]u8 = undefined;
+    var writer: std.Io.File.Writer = .initStreaming(.stdout(), io, &buffer);
+    try writer.interface.writeAll(text);
+    try writer.interface.flush();
+}
+
+test {
+    _ = @import("rex.zig");
+    _ = @import("theme.zig");
+    _ = @import("ui.zig");
+    _ = @import("diff_view.zig");
+}

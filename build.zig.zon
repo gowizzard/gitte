@@ -1,0 +1,19 @@
+.{
+    .name = .gitte,
+    .version = "0.1.0",
+    .fingerprint = 0x8e6d0d6024597b6f,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .vaxis = .{
+            .url = "git+https://github.com/rockorager/libvaxis#57da78dbd41396ed2c31fa8b9add5dc0fb68ab26",
+            .hash = "vaxis-0.6.0-BWNV_HeFFwB50aGtOrfZCbolmzma5iEFHNtPMm7DGxi5",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "scripts",
+        "README.md",
+    },
+}

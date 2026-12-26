@@ -1,1 +1,127 @@
-# gitte
+# A Simple Git Client for the Terminal
+
+`gitte` ist ein Git-Client für das Terminal, der ohne Git-Vorwissen bedienbar sein soll. Er zeigt den Commit-Graph mit farbigen Linien, ganz oben die Änderungen, die noch nicht committet sind, und kann committen, pushen und pullen. Jede Aktion geht mit der Tastatur, der Maus oder dem Finger, auch in sehr kleinen Terminals wie [Rex](https://www.superlogical.com/rex/docs/what-is-rex) auf dem iPhone. Außer `git` braucht `gitte` kein weiteres Programm.
+
+## Installation
+
+Du brauchst Zig 0.17.1 und Git.
+
+```sh
+zig build -Doptimize=ReleaseSafe
+rm -f ~/.local/bin/gitte && cp zig-out/bin/gitte ~/.local/bin/gitte
+```
+
+Die alte Datei erst löschen und dann kopieren. Überschreibt man sie nur, beendet macOS das Programm beim Start mit Signal 9.
+
+## Verwendung
+
+```sh
+gitte [PATH]
+```
+
+Ohne `PATH` nimmt `gitte` das Repository des aktuellen Verzeichnisses. Beim Start ist die Zeile mit den offenen Änderungen ausgewählt, daneben stehen die betroffenen Dateien.
+
+### Ansehen
+
+| Taste | Wirkung |
+|---|---|
+| `↑` `↓` oder `j` `k` | Auswahl bewegen |
+| `g` `G`, `Bild↑` `Bild↓` | zum Anfang, zum Ende, seitenweise |
+| `Enter` | den Diff des gewählten Eintrags öffnen |
+| `→` `←` | in die Dateiliste rechts wechseln und zurück, `Enter` öffnet dort den Diff der gewählten Datei |
+| `Tab` | die Liste der Worktrees und Branches auf- und zuklappen, auch per Klick auf den Branch-Namen im Kopf. `Enter` springt dort zum Commit und schließt sie |
+| `r` | neu laden |
+| `q` | beenden |
+
+Die Diff-Ansicht zeigt eine Datei zur Zeit mit Zeilennummern, auf breiten Bildschirmen daneben den Commit und die Liste der geänderten Dateien. `↑` und `↓` blättern, `←` und `→` wechseln die Datei, `q` schließt die Ansicht.
+
+In Rex öffnet sich der Diff als Split neben `gitte`, in der schmalen Ansicht als Floating Pane. Außerhalb von Rex erscheint er im selben Terminal.
+
+### Committen, pushen, pullen
+
+| Taste | Wirkung |
+|---|---|
+| `c` | alle offenen Änderungen committen |
+| `p` | den aktuellen Branch pushen |
+| `u` | pullen |
+
+- **Commit:** `c` öffnet einen Dialog für die Nachricht, `gitte` startet dafür keinen Editor. Der Commit enthält immer alle offenen Änderungen, auch neue Dateien. Hooks und Signaturen gelten wie in der Shell.
+- **Push:** legt beim ersten Mal den Branch auf dem Remote an und überschreibt dort nie etwas.
+- **Pull:** holt nur, wenn sich dein Branch ohne Merge vorspulen lässt. Haben sich beide Seiten geändert, meldet `gitte` das und ändert nichts.
+
+Fragt Git nach einem Passwort, schlägt die Aktion fehl. Die Zugangsdaten müssen aus dem SSH-Agenten oder einem Credential Helper kommen.
+
+### Maus, Finger und kleine Terminals
+
+Klick wählt aus, das Mausrad blättert, die Hinweise in der Fußzeile sind Knöpfe, und ein Klick auf eine Datei öffnet ihren Diff.
+
+Unter 84 Spalten schaltet `gitte` in eine schmale Ansicht. Sie zeigt den Graph mit einer Karte zum gewählten Eintrag darunter, unter 60 Spalten mit zwei Zeilen je Commit, und die Fußzeile besteht aus antippbaren Wörtern wie `diff`, `commit`, `pull` und `branches`. Ein zweiter Tipp auf den gewählten Eintrag öffnet ebenfalls den Diff. Das funktioniert bis hinunter zu etwa 27 Spalten.
+
+### Änderungen anzeigen
+
+```sh
+gitte show [REVISION] [-C PATH]
+```
+
+| Aufruf | Zeigt |
+|---|---|
+| `gitte show` | die nicht committeten Änderungen, auch neue Dateien |
+| `gitte show HEAD~1` | einen Commit |
+| `gitte show main..feature` | den Unterschied zwischen zwei Ständen |
+
+In einem Rex-Pane öffnet der Befehl die Änderungen in einem Floating Pane im selben Fenster und kehrt sofort zurück. So kann ein Agent dir zeigen, was er geändert hat. Ein weiterer Aufruf ersetzt das vorige Floating Pane. Eine unbekannte Revision meldet der Befehl mit Exit-Code 1, ohne etwas zu öffnen. Außerhalb von Rex zeigt er sie im selben Terminal, und wenn die Ausgabe umgeleitet ist, gibt er den Patch als Text aus.
+
+## Entwicklung
+
+```sh
+zig build
+zig build test
+zig build run -- /path/to/repository
+```
+
+Das Programm liegt danach unter `zig-out/bin/gitte`. Regeln und Aufbau stehen in `AGENTS.md` und unter `docs/`.
+
+### Demodaten
+
+```sh
+scripts/demo.sh
+zig-out/bin/gitte /tmp/gitte-demo/shop
+```
+
+Das Skript legt unter `/tmp/gitte-demo` einen kleinen Shop mit erfundenen Autoren an. Ein anderes Ziel nimmt es als Argument. Ein erneuter Aufruf löscht den Ordner und baut alles neu auf, so ist nach jedem Test wieder der Ausgangszustand da. Einen Ordner, den es nicht selbst angelegt hat, fasst es nicht an.
+
+| Ordner | Inhalt |
+|---|---|
+| `shop` | Hauptrepository auf `main`, zwei Commits vor `origin`, mit sieben geänderten Dateien (vorgemerkt, bearbeitet, gelöscht), einer neuen Datei und einem Stash |
+| `shop-tax-fix` | Worktree auf `fix/tax-rounding` mit einer offenen Änderung |
+| `shop-search` | Worktree auf `feature/search`, einen Commit vor `origin`, mit einer bearbeiteten Datei |
+| `shop-wishlist` | Worktree auf `feature/wishlist` mit zwei bearbeiteten Dateien und einer neuen |
+| `shop-release` | Worktree auf `release/0.2`, ohne Änderungen |
+| `shop-v0.1` | Worktree ohne Branch auf dem Tag `v0.1.0` |
+| `origin.git` | lokales Remote, damit Push, Pull und Fetch ohne Netz funktionieren |
+
+Die Historie hat 45 Commits auf neun Branches mit Merges und drei Tags. Viele Commits ändern bestehende Zeilen statt nur Dateien anzulegen. Dazu kommen ein Commit mit zwölf Dateien, eine Binärdatei, eine umbenannte Datei, eine sehr lange Betreffzeile und Umlaute. `feature/coupons` liegt einen Commit vor und einen hinter `origin`, `feature/price-labels` erzeugt beim Merge in `main` einen Konflikt in `src/money.ts`, `chore/ci` und `spike/offline-cache` gibt es nur lokal, `origin/renovate/eslint-9` nur auf dem Remote. Die Zeitstempel sind relativ zum Aufruf, das Alter der Commits bleibt also gleich.
+
+Für lange Historien hängt `--commits 500` entsprechend viele ältere Commits mit gelegentlichen Merges an:
+
+```sh
+scripts/demo.sh --commits 500
+```
+
+## Besonderheiten
+
+- Der Commit nimmt immer alles. Einzelne Dateien auswählen, Branches wechseln oder anlegen, Stash und Rückgängig gibt es noch nicht.
+- `gitte` aktualisiert sich nicht von selbst. Nach Änderungen von außen lädt `r` neu.
+- `gitte` lädt die letzten 3000 Commits über alle Branches. Ein Branch, dessen Spitze älter ist, lässt sich in der Liste der Branches auswählen, aber nicht anspringen.
+- Die Farben richten sich nach der Hintergrundfarbe, die das Terminal meldet. Meldet es keine, nimmt `gitte` ein dunkles Theme an.
+
+## Weitere Informationen
+
+Hier sind einige Links zu weiteren Informationen:
+
+- [Rex Dokumentation](https://www.superlogical.com/rex/docs/what-is-rex)
+- [libvaxis](https://github.com/rockorager/libvaxis)
+
+## Hilfe & Fragen
+
+Bei Fragen zu `gitte` kannst du dich jederzeit per Slack an Jonas Kwiedor wenden.

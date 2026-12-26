@@ -1,0 +1,681 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+pub const field_sep = "\x1f";
+pub const record_sep = "\x1e";
+
+pub const log_format = "--format=%H%x1f%P%x1f%an%x1f%ar%x1f%D%x1f%s%x1e";
+pub const show_format = "--format=%an%x1f%ae%x1f%ad%x1f%B%x1e";
+
+pub const Error = error{ GitFailed, NotARepository } || Allocator.Error || std.process.RunError;
+
+pub const Commit = struct {
+    hash: []const u8,
+    parents: []const []const u8,
+    author: []const u8,
+    age: []const u8,
+    refs: []const Ref,
+    subject: []const u8,
+    kind: Kind = .commit,
+
+    pub const Kind = enum { commit, stash, changes };
+
+    pub fn short(self: Commit) []const u8 {
+        return self.hash[0..@min(self.hash.len, 7)];
+    }
+};
+
+pub const Ref = struct {
+    kind: Kind,
+    name: []const u8,
+    head: bool = false,
+
+    pub const Kind = enum { head, local, remote, tag, stash };
+};
+
+pub const Worktree = struct {
+    path: []const u8,
+    head: []const u8 = "",
+    branch: ?[]const u8 = null,
+    bare: bool = false,
+    status: Status = .{},
+
+    pub fn name(self: Worktree) []const u8 {
+        return std.fs.path.basename(self.path);
+    }
+};
+
+pub const Status = struct {
+    changes: u32 = 0,
+    ahead: u32 = 0,
+    behind: u32 = 0,
+    upstream: bool = false,
+};
+
+pub const Branch = struct {
+    name: []const u8,
+    hash: []const u8,
+    current: bool = false,
+    ahead: u32 = 0,
+    behind: u32 = 0,
+    upstream: []const u8 = "",
+};
+
+const stash_refs = [_]Ref{.{ .kind = .stash, .name = "stash" }};
+
+pub const FileChange = struct {
+    added: ?u32,
+    deleted: ?u32,
+    path: []const u8,
+};
+
+pub const Details = struct {
+    author: []const u8,
+    email: []const u8,
+    date: []const u8,
+    message: []const u8,
+    files: []const FileChange,
+};
+
+pub const Outcome = struct {
+    ok: bool,
+    text: []const u8,
+};
+
+pub const Repo = struct {
+    io: Io,
+    root: []const u8,
+    env: ?*const std.process.Environ.Map = null,
+
+    pub fn commitAll(self: Repo, arena: Allocator, message: []const u8) Error!Outcome {
+        const staged = try self.act(arena, &.{ "git", "add", "-A" });
+        if (!staged.ok) return staged;
+        return self.act(arena, &.{ "git", "commit", "-m", message });
+    }
+
+    pub fn push(self: Repo, arena: Allocator, branch: []const u8, upstream: bool) Error!Outcome {
+        if (upstream) return self.act(arena, &.{ "git", "push" });
+        const remotes = run(arena, self.io, self.root, &.{ "git", "remote" }) catch |err| switch (err) {
+            error.GitFailed => "",
+            else => |e| return e,
+        };
+        var names = std.mem.tokenizeAny(u8, remotes, "\r\n");
+        const remote = names.next() orelse return .{ .ok = false, .text = "no remote to push to" };
+        return self.act(arena, &.{ "git", "push", "--set-upstream", remote, branch });
+    }
+
+    pub fn pull(self: Repo, arena: Allocator) Error!Outcome {
+        return self.act(arena, &.{ "git", "pull", "--ff-only" });
+    }
+
+    fn act(self: Repo, arena: Allocator, argv: []const []const u8) Error!Outcome {
+        const result = try std.process.run(arena, self.io, .{
+            .argv = argv,
+            .cwd = .{ .path = self.root },
+            .environ_map = self.env,
+        });
+        const ok = switch (result.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        const output = if (std.mem.trim(u8, result.stderr, "\r\n ").len > 0) result.stderr else result.stdout;
+        return .{ .ok = ok, .text = if (ok) "" else explain(output) };
+    }
+
+    pub fn open(arena: Allocator, io: Io, cwd: []const u8) Error!Repo {
+        const out = run(arena, io, cwd, &.{ "git", "rev-parse", "--show-toplevel" }) catch |err| switch (err) {
+            error.GitFailed => return error.NotARepository,
+            else => |e| return e,
+        };
+        return .{ .io = io, .root = std.mem.trim(u8, out, "\r\n") };
+    }
+
+    pub fn log(self: Repo, arena: Allocator, limit: u32) Error![]Commit {
+        var limit_buf: [16]u8 = undefined;
+        const limit_arg = std.fmt.bufPrint(&limit_buf, "{d}", .{limit}) catch unreachable;
+        const out = run(arena, self.io, self.root, &.{
+            "git",         "log", "--exclude=refs/stash", "--all",    "--date-order", "--decorate=full",
+            "-n",          limit_arg,        log_format,             "HEAD",
+        }) catch |err| switch (err) {
+            error.GitFailed => return &.{},
+            else => |e| return e,
+        };
+        return parseLog(arena, out);
+    }
+
+    pub fn worktrees(self: Repo, arena: Allocator) Error![]Worktree {
+        const out = try run(arena, self.io, self.root, &.{ "git", "worktree", "list", "--porcelain" });
+        const list = try parseWorktrees(arena, out);
+        for (list) |*wt| {
+            if (wt.bare) continue;
+            const status = run(arena, self.io, wt.path, &.{
+                "git", "status", "--porcelain=v2", "--branch", "--untracked-files=all",
+            }) catch continue;
+            wt.status = parseStatus(status);
+        }
+        return list;
+    }
+
+    pub fn stashes(self: Repo, arena: Allocator) Error![]Commit {
+        const out = run(arena, self.io, self.root, &.{ "git", "stash", "list", log_format }) catch |err| switch (err) {
+            error.GitFailed => return &.{},
+            else => |e| return e,
+        };
+        const list = try parseLog(arena, out);
+        for (list) |*stash| {
+            stash.kind = .stash;
+            stash.parents = stash.parents[0..@min(stash.parents.len, 1)];
+            stash.refs = &stash_refs;
+            stash.subject = try stashSubject(arena, stash.subject);
+        }
+        return list;
+    }
+
+    pub fn branches(self: Repo, arena: Allocator) Error![]Branch {
+        const out = try run(arena, self.io, self.root, &.{
+            "git",          "for-each-ref", "--sort=-committerdate",
+            branch_format, "refs/heads",
+        });
+        return parseBranches(arena, out);
+    }
+
+    pub fn remoteBranches(self: Repo, arena: Allocator, local: []const Branch) Error![]Branch {
+        const out = try run(arena, self.io, self.root, &.{
+            "git",                                                "for-each-ref", "--sort=-committerdate",
+            "--format=%(refname:short)\x1f%(objectname)", "refs/remotes",
+        });
+        return parseRemoteBranches(arena, out, local);
+    }
+
+    pub fn changes(self: Repo, arena: Allocator) Error!Details {
+        var files: std.ArrayList(FileChange) = .empty;
+        const tracked = run(arena, self.io, self.root, &.{ "git", "diff", "--numstat", "HEAD", "--" }) catch |err| switch (err) {
+            error.GitFailed => "",
+            else => |e| return e,
+        };
+        try parseNumstat(arena, tracked, &files);
+
+        const untracked = try run(arena, self.io, self.root, &.{
+            "git", "ls-files", "--others", "--exclude-standard", "-z",
+        });
+        var paths = std.mem.tokenizeScalar(u8, untracked, 0);
+        while (paths.next()) |path| {
+            const stat = try runAllowing(arena, self.io, self.root, &.{
+                "git", "diff", "--no-index", "--numstat", "--", "/dev/null", path,
+            }, 1);
+            const added, _ = std.mem.cutScalar(u8, stat, '\t') orelse .{ "", "" };
+            try files.append(arena, .{
+                .added = std.fmt.parseInt(u32, added, 10) catch null,
+                .deleted = 0,
+                .path = path,
+            });
+        }
+        return .{ .author = "", .email = "", .date = "", .message = "", .files = try files.toOwnedSlice(arena) };
+    }
+
+    pub fn hasChanges(self: Repo, arena: Allocator) Error!bool {
+        const out = try run(arena, self.io, self.root, &.{ "git", "status", "--porcelain" });
+        return std.mem.trim(u8, out, "\r\n ").len > 0;
+    }
+
+    pub fn isRevision(self: Repo, arena: Allocator, revision: []const u8) Error!bool {
+        if (revision.len == 0 or revision[0] == '-') return false;
+        const separator: []const u8 = if (std.mem.find(u8, revision, "...") != null) "..." else "..";
+        var sides = std.mem.splitSequence(u8, revision, separator);
+        while (sides.next()) |side| {
+            if (side.len == 0) continue;
+            const commit = try std.fmt.allocPrint(arena, "{s}^{{commit}}", .{side});
+            _ = run(arena, self.io, self.root, &.{
+                "git", "rev-parse", "--verify", "--quiet", "--end-of-options", commit,
+            }) catch |err| switch (err) {
+                error.GitFailed => return false,
+                else => |e| return e,
+            };
+        }
+        return true;
+    }
+
+    pub fn patch(self: Repo, arena: Allocator, target: ?[]const u8) Error![]const u8 {
+        if (target) |revision| {
+            if (isRange(revision)) return run(arena, self.io, self.root, &.{
+                "git", "diff", "--no-color", "--no-ext-diff", "--patch", revision, "--",
+            });
+            return run(arena, self.io, self.root, &.{
+                "git",      "show",                       "--no-color", "--no-ext-diff", "--patch",
+                "--format=", "--diff-merges=first-parent", revision,     "--",
+            });
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        const tracked = run(arena, self.io, self.root, &.{
+            "git", "diff", "--no-color", "--no-ext-diff", "--patch", "HEAD", "--",
+        }) catch |err| switch (err) {
+            error.GitFailed => "",
+            else => |e| return e,
+        };
+        try out.appendSlice(arena, tracked);
+
+        const untracked = try run(arena, self.io, self.root, &.{
+            "git", "ls-files", "--others", "--exclude-standard", "-z",
+        });
+        var paths = std.mem.tokenizeScalar(u8, untracked, 0);
+        while (paths.next()) |path| {
+            const added = try runAllowing(arena, self.io, self.root, &.{
+                "git", "diff", "--no-color", "--no-ext-diff", "--no-index", "--patch", "--", "/dev/null", path,
+            }, 1);
+            try out.appendSlice(arena, added);
+        }
+        return out.toOwnedSlice(arena);
+    }
+
+    pub fn details(self: Repo, arena: Allocator, hash: []const u8) Error!Details {
+        const out = try run(arena, self.io, self.root, &.{
+            "git",        "show", "--numstat", "--diff-merges=first-parent", "--date=format:%Y-%m-%d %H:%M",
+            show_format, hash,
+        });
+        return parseDetails(arena, out);
+    }
+};
+
+const branch_format = "--format=%(HEAD)\x1f%(refname:short)\x1f%(objectname)\x1f%(upstream:short)\x1f%(upstream:track,nobracket)";
+
+pub fn stashSubject(arena: Allocator, subject: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.cutPrefix(u8, subject, "On ")) |rest| {
+        _, const text = std.mem.cut(u8, rest, ": ") orelse return subject;
+        return text;
+    }
+    if (std.mem.cutPrefix(u8, subject, "WIP on ")) |rest| {
+        const branch, _ = std.mem.cutScalar(u8, rest, ':') orelse return subject;
+        return std.fmt.allocPrint(arena, "changes set aside on {s}", .{branch});
+    }
+    return subject;
+}
+
+pub fn withStashes(arena: Allocator, commits: []const Commit, stashes: []const Commit) Allocator.Error![]Commit {
+    var out: std.ArrayList(Commit) = try .initCapacity(arena, commits.len + stashes.len);
+    for (commits) |commit| {
+        for (stashes) |stash| {
+            if (stash.parents.len == 1 and std.mem.eql(u8, stash.parents[0], commit.hash)) out.appendAssumeCapacity(stash);
+        }
+        out.appendAssumeCapacity(commit);
+    }
+    return out.toOwnedSlice(arena);
+}
+
+pub fn explain(output: []const u8) []const u8 {
+    if (std.mem.find(u8, output, "[rejected]") != null or std.mem.find(u8, output, "non-fast-forward") != null) {
+        return "pull first, the remote is ahead";
+    }
+    if (std.mem.find(u8, output, "fast-forward") != null or std.mem.find(u8, output, "ivergent") != null) {
+        return "both sides changed, this needs a merge";
+    }
+    if (std.mem.find(u8, output, "no tracking information") != null) {
+        return "nothing to pull yet, push first";
+    }
+    if (std.mem.find(u8, output, "nothing to commit") != null) return "nothing to commit";
+
+    var last: []const u8 = "git failed";
+    var lines = std.mem.tokenizeAny(u8, output, "\r\n");
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t");
+        if (line.len == 0) continue;
+        if (std.mem.cutPrefix(u8, line, "fatal: ")) |text| return text;
+        if (std.mem.cutPrefix(u8, line, "error: ")) |text| return text;
+        last = line;
+    }
+    return last;
+}
+
+pub fn isRange(revision: []const u8) bool {
+    return std.mem.find(u8, revision, "..") != null;
+}
+
+fn runAllowing(arena: Allocator, io: Io, cwd: []const u8, argv: []const []const u8, max_code: u8) Error![]u8 {
+    const result = try std.process.run(arena, io, .{ .argv = argv, .cwd = .{ .path = cwd } });
+    switch (result.term) {
+        .exited => |code| if (code > max_code) return error.GitFailed,
+        else => return error.GitFailed,
+    }
+    return result.stdout;
+}
+
+pub fn run(arena: Allocator, io: Io, cwd: []const u8, argv: []const []const u8) Error![]u8 {
+    const result = try std.process.run(arena, io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+    });
+    switch (result.term) {
+        .exited => |code| if (code != 0) return error.GitFailed,
+        else => return error.GitFailed,
+    }
+    return result.stdout;
+}
+
+pub fn parseLog(arena: Allocator, bytes: []const u8) Allocator.Error![]Commit {
+    var commits: std.ArrayList(Commit) = .empty;
+    var records = std.mem.splitSequence(u8, bytes, record_sep);
+    while (records.next()) |raw| {
+        const record = std.mem.trimStart(u8, raw, "\r\n");
+        if (record.len == 0) continue;
+        var fields = std.mem.splitSequence(u8, record, field_sep);
+        const hash = fields.next() orelse continue;
+        const parents_raw = fields.next() orelse continue;
+        const author = fields.next() orelse continue;
+        const age = fields.next() orelse continue;
+        const refs_raw = fields.next() orelse continue;
+        const subject = fields.rest();
+
+        var parents: std.ArrayList([]const u8) = .empty;
+        var parent_it = std.mem.tokenizeScalar(u8, parents_raw, ' ');
+        while (parent_it.next()) |parent| try parents.append(arena, parent);
+
+        try commits.append(arena, .{
+            .hash = hash,
+            .parents = try parents.toOwnedSlice(arena),
+            .author = author,
+            .age = std.mem.cutSuffix(u8, age, " ago") orelse age,
+            .refs = try parseRefs(arena, refs_raw),
+            .subject = subject,
+        });
+    }
+    return commits.toOwnedSlice(arena);
+}
+
+pub fn parseRefs(arena: Allocator, raw: []const u8) Allocator.Error![]Ref {
+    var refs: std.ArrayList(Ref) = .empty;
+    var it = std.mem.splitSequence(u8, raw, ", ");
+    while (it.next()) |entry| {
+        if (std.mem.cutPrefix(u8, entry, "HEAD -> refs/heads/")) |branch| {
+            try refs.append(arena, .{ .kind = .local, .name = branch, .head = true });
+        } else if (std.mem.eql(u8, entry, "HEAD")) {
+            try refs.append(arena, .{ .kind = .head, .name = entry, .head = true });
+        } else if (std.mem.cutPrefix(u8, entry, "tag: refs/tags/")) |tag| {
+            try refs.append(arena, .{ .kind = .tag, .name = tag });
+        } else if (std.mem.cutPrefix(u8, entry, "refs/heads/")) |branch| {
+            try refs.append(arena, .{ .kind = .local, .name = branch });
+        } else if (std.mem.cutPrefix(u8, entry, "refs/remotes/")) |remote| {
+            if (std.mem.endsWith(u8, remote, "/HEAD")) continue;
+            try refs.append(arena, .{ .kind = .remote, .name = remote });
+        }
+    }
+    return refs.toOwnedSlice(arena);
+}
+
+pub fn parseWorktrees(arena: Allocator, bytes: []const u8) Allocator.Error![]Worktree {
+    var list: std.ArrayList(Worktree) = .empty;
+    var current: ?Worktree = null;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) {
+            if (current) |wt| try list.append(arena, wt);
+            current = null;
+            continue;
+        }
+        if (std.mem.cutPrefix(u8, line, "worktree ")) |path| {
+            if (current) |wt| try list.append(arena, wt);
+            current = .{ .path = path };
+            continue;
+        }
+        const wt = if (current) |*c| c else continue;
+        if (std.mem.cutPrefix(u8, line, "HEAD ")) |head| {
+            wt.head = head;
+        } else if (std.mem.cutPrefix(u8, line, "branch ")) |ref| {
+            wt.branch = std.mem.cutPrefix(u8, ref, "refs/heads/") orelse ref;
+        } else if (std.mem.eql(u8, line, "bare")) {
+            wt.bare = true;
+        }
+    }
+    if (current) |wt| try list.append(arena, wt);
+    return list.toOwnedSlice(arena);
+}
+
+pub fn parseStatus(bytes: []const u8) Status {
+    var status: Status = .{};
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.cutPrefix(u8, line, "# branch.ab ")) |ab| {
+            status.upstream = true;
+            var parts = std.mem.tokenizeScalar(u8, ab, ' ');
+            if (parts.next()) |ahead| status.ahead = parseCount(ahead);
+            if (parts.next()) |behind| status.behind = parseCount(behind);
+        } else if (line[0] != '#') {
+            status.changes += 1;
+        }
+    }
+    return status;
+}
+
+fn parseCount(text: []const u8) u32 {
+    const digits = std.mem.trimStart(u8, text, "+-");
+    return std.fmt.parseInt(u32, digits, 10) catch 0;
+}
+
+pub fn parseBranches(arena: Allocator, bytes: []const u8) Allocator.Error![]Branch {
+    var list: std.ArrayList(Branch) = .empty;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw| {
+        var fields = std.mem.splitSequence(u8, std.mem.trimEnd(u8, raw, "\r"), field_sep);
+        const marker = fields.next() orelse continue;
+        const name = fields.next() orelse continue;
+        const hash = fields.next() orelse continue;
+        var branch: Branch = .{
+            .name = name,
+            .hash = hash,
+            .current = std.mem.eql(u8, marker, "*"),
+            .upstream = fields.next() orelse "",
+        };
+        var track = std.mem.splitSequence(u8, fields.next() orelse "", ", ");
+        while (track.next()) |part| {
+            if (std.mem.cutPrefix(u8, part, "ahead ")) |count| branch.ahead = parseCount(count);
+            if (std.mem.cutPrefix(u8, part, "behind ")) |count| branch.behind = parseCount(count);
+        }
+        try list.append(arena, branch);
+    }
+    return list.toOwnedSlice(arena);
+}
+
+pub fn parseRemoteBranches(arena: Allocator, bytes: []const u8, local: []const Branch) Allocator.Error![]Branch {
+    var list: std.ArrayList(Branch) = .empty;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    outer: while (lines.next()) |raw| {
+        const name, const hash = std.mem.cut(u8, std.mem.trimEnd(u8, raw, "\r"), field_sep) orelse continue;
+        _, const short = std.mem.cutScalar(u8, name, '/') orelse continue;
+        if (std.mem.eql(u8, short, "HEAD")) continue;
+        for (local) |branch| {
+            if (std.mem.eql(u8, branch.upstream, name) or std.mem.eql(u8, branch.name, short)) continue :outer;
+        }
+        try list.append(arena, .{ .name = name, .hash = hash });
+    }
+    return list.toOwnedSlice(arena);
+}
+
+pub fn parseDetails(arena: Allocator, bytes: []const u8) Allocator.Error!Details {
+    const head, const tail = std.mem.cut(u8, bytes, record_sep) orelse .{ bytes, "" };
+    var fields = std.mem.splitSequence(u8, head, field_sep);
+    const author = fields.next() orelse "";
+    const email = fields.next() orelse "";
+    const date = fields.next() orelse "";
+    const message = std.mem.trim(u8, fields.rest(), "\r\n ");
+
+    var files: std.ArrayList(FileChange) = .empty;
+    try parseNumstat(arena, tail, &files);
+    return .{
+        .author = author,
+        .email = email,
+        .date = date,
+        .message = message,
+        .files = try files.toOwnedSlice(arena),
+    };
+}
+
+fn parseNumstat(arena: Allocator, bytes: []const u8, files: *std.ArrayList(FileChange)) Allocator.Error!void {
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const added = cols.next() orelse continue;
+        const deleted = cols.next() orelse continue;
+        const path = cols.rest();
+        if (path.len == 0) continue;
+        try files.append(arena, .{
+            .added = std.fmt.parseInt(u32, added, 10) catch null,
+            .deleted = std.fmt.parseInt(u32, deleted, 10) catch null,
+            .path = path,
+        });
+    }
+}
+
+const testing = std.testing;
+
+test "parseLog reads commits with parents and refs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bytes =
+        "c3\x1fc2 c1\x1fAda\x1f2 hours ago\x1fHEAD -> refs/heads/main, refs/remotes/gitlab/main, tag: refs/tags/v1.0, refs/stash\x1fMerge feature\x1e\n" ++
+        "c2\x1fc0\x1fGrace\x1f3 days ago\x1frefs/heads/origin/login\x1fAdd login\x1e\n" ++
+        "c1\x1fc0\x1fAda\x1f4 days ago\x1f\x1fFix typo\x1e\n" ++
+        "c0\x1f\x1fAda\x1f5 days ago\x1f\x1fInitial commit\x1e\n";
+    const commits = try parseLog(arena, bytes);
+
+    try testing.expectEqual(4, commits.len);
+    try testing.expectEqualStrings("c3", commits[0].hash);
+    try testing.expectEqual(2, commits[0].parents.len);
+    try testing.expectEqualStrings("c1", commits[0].parents[1]);
+    try testing.expectEqualStrings("2 hours", commits[0].age);
+    try testing.expectEqual(3, commits[0].refs.len);
+    try testing.expect(commits[0].refs[0].head);
+    try testing.expectEqualStrings("main", commits[0].refs[0].name);
+    try testing.expectEqual(Ref.Kind.remote, commits[0].refs[1].kind);
+    try testing.expectEqualStrings("gitlab/main", commits[0].refs[1].name);
+    try testing.expectEqualStrings("origin/login", commits[1].refs[0].name);
+    try testing.expectEqual(Ref.Kind.tag, commits[0].refs[2].kind);
+    try testing.expectEqual(Ref.Kind.local, commits[1].refs[0].kind);
+    try testing.expectEqual(0, commits[3].parents.len);
+    try testing.expectEqualStrings("Initial commit", commits[3].subject);
+}
+
+test "parseWorktrees reads branch, detached and bare entries" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bytes =
+        "worktree /repo\nHEAD aaa\nbranch refs/heads/main\n\n" ++
+        "worktree /repo-feature\nHEAD bbb\ndetached\n\n" ++
+        "worktree /repo.git\nbare\n";
+    const list = try parseWorktrees(arena, bytes);
+
+    try testing.expectEqual(3, list.len);
+    try testing.expectEqualStrings("main", list[0].branch.?);
+    try testing.expectEqualStrings("repo-feature", list[1].name());
+    try testing.expectEqual(null, list[1].branch);
+    try testing.expect(list[2].bare);
+}
+
+test "parseStatus counts changes and reads ahead and behind" {
+    const status = parseStatus(
+        "# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -1\n" ++
+            "1 .M N... 100644 100644 100644 a b src/main.zig\n? notes.txt\n",
+    );
+    try testing.expectEqual(2, status.changes);
+    try testing.expectEqual(2, status.ahead);
+    try testing.expectEqual(1, status.behind);
+    try testing.expect(status.upstream);
+}
+
+test "parseDetails splits message and file changes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bytes = "Ada\x1fada@example.com\x1f2026-12-01 10:00\x1fAdd graph\n\nWith lanes.\n\x1e\n" ++
+        "12\t3\tsrc/graph.zig\n-\t-\tassets/logo.png\n";
+    const details = try parseDetails(arena, bytes);
+
+    try testing.expectEqualStrings("Ada", details.author);
+    try testing.expectEqualStrings("Add graph\n\nWith lanes.", details.message);
+    try testing.expectEqual(2, details.files.len);
+    try testing.expectEqual(12, details.files[0].added.?);
+    try testing.expectEqual(null, details.files[1].added);
+    try testing.expectEqualStrings("assets/logo.png", details.files[1].path);
+}
+
+test "parseBranches reads the distance to the upstream" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bytes = "*\x1fmain\x1faaa\x1forigin/main\x1fahead 2\n" ++
+        " \x1ffeature/coupons\x1fbbb\x1forigin/feature/coupons\x1fahead 1, behind 3\n" ++
+        " \x1fspike\x1fccc\x1f\x1f\n";
+    const list = try parseBranches(arena, bytes);
+
+    try testing.expectEqual(3, list.len);
+    try testing.expect(list[0].current);
+    try testing.expectEqual(2, list[0].ahead);
+    try testing.expectEqual(1, list[1].ahead);
+    try testing.expectEqual(3, list[1].behind);
+    try testing.expectEqualStrings("", list[2].upstream);
+}
+
+test "parseRemoteBranches keeps only branches without a local one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const local = [_]Branch{
+        .{ .name = "main", .hash = "aaa", .upstream = "origin/main" },
+        .{ .name = "topic", .hash = "bbb" },
+    };
+    const bytes = "origin/HEAD\x1faaa\norigin/main\x1faaa\norigin/topic\x1fbbb\norigin/renovate/eslint\x1fccc\n";
+    const list = try parseRemoteBranches(arena, bytes, &local);
+
+    try testing.expectEqual(1, list.len);
+    try testing.expectEqualStrings("origin/renovate/eslint", list[0].name);
+}
+
+test "withStashes puts each stash above the commit it was made on" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const commits = [_]Commit{
+        .{ .hash = "b", .parents = &.{"a"}, .author = "", .age = "", .refs = &.{}, .subject = "second" },
+        .{ .hash = "a", .parents = &.{}, .author = "", .age = "", .refs = &.{}, .subject = "first" },
+    };
+    const stashes = [_]Commit{
+        .{ .hash = "s", .parents = &.{"a"}, .author = "", .age = "", .refs = &.{}, .subject = "saved", .kind = .stash },
+    };
+    const list = try withStashes(arena, &commits, &stashes);
+
+    try testing.expectEqual(3, list.len);
+    try testing.expectEqualStrings("b", list[0].hash);
+    try testing.expectEqualStrings("s", list[1].hash);
+    try testing.expectEqualStrings("a", list[2].hash);
+}
+
+test "stashSubject drops the prefix git adds" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqualStrings("wip: gift wrapping", try stashSubject(arena, "On main: wip: gift wrapping"));
+    try testing.expectEqualStrings("changes set aside on main", try stashSubject(arena, "WIP on main: 45439e2 fix: weekends"));
+}
+
+test "explain turns git output into one plain sentence" {
+    try testing.expectEqualStrings(
+        "pull first, the remote is ahead",
+        explain("To origin.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs\n"),
+    );
+    try testing.expectEqualStrings(
+        "both sides changed, this needs a merge",
+        explain("hint: Diverging branches can't be fast-forwarded\nfatal: Not possible to fast-forward, aborting.\n"),
+    );
+    try testing.expectEqualStrings("unable to access the remote", explain("fatal: unable to access the remote\n"));
+    try testing.expectEqualStrings("hook said no", explain("running checks\nhook said no\n"));
+}

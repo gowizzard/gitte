@@ -1,0 +1,65 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const vaxis = @import("vaxis");
+const Window = vaxis.Window;
+const Style = vaxis.Style;
+
+pub fn put(win: Window, col: u16, row: u16, width: u16, text: []const u8, style: Style) u16 {
+    if (width == 0 or col >= win.width or row >= win.height) return col;
+    const area = win.child(.{
+        .x_off = col,
+        .y_off = row,
+        .width = @min(width, win.width - col),
+        .height = 1,
+    });
+    const result = area.print(&.{.{ .text = text, .style = style }}, .{ .wrap = .none });
+    return col + result.col;
+}
+
+pub fn fit(arena: Allocator, win: Window, text: []const u8, width: u16) []const u8 {
+    if (width == 0) return "";
+    if (win.gwidth(text) <= width) return text;
+    var used: u16 = 0;
+    var end: usize = 0;
+    var it: std.unicode.Utf8Iterator = .{ .bytes = text, .i = 0 };
+    while (it.nextCodepointSlice()) |slice| {
+        const next = used + win.gwidth(slice);
+        if (next + 1 > width) break;
+        used = next;
+        end += slice.len;
+    }
+    return std.fmt.allocPrint(arena, "{s}…", .{text[0..end]}) catch text[0..end];
+}
+
+pub fn wrapEnd(win: Window, text: []const u8, width: u16) usize {
+    var used: u16 = 0;
+    var end: usize = 0;
+    var soft: usize = 0;
+    var it: std.unicode.Utf8Iterator = .{ .bytes = text, .i = 0 };
+    while (it.nextCodepointSlice()) |slice| {
+        const next = used + win.gwidth(slice);
+        if (next > width and end > 0) {
+            const at_space = slice.len == 1 and slice[0] == ' ';
+            if (at_space) return end + 1;
+            return if (soft * 2 >= end) soft else end;
+        }
+        used = next;
+        end += slice.len;
+        if (slice.len == 1 and slice[0] == ' ') soft = end;
+    }
+    return text.len;
+}
+
+pub fn tailFit(win: Window, path: []const u8, width: u16) []const u8 {
+    var text = path;
+    while (win.gwidth(text) > width) {
+        _, const rest = std.mem.cutScalar(u8, text, '/') orelse return text;
+        text = rest;
+    }
+    return text;
+}
+
+pub fn fillRow(win: Window, row: u16, style: Style) void {
+    if (row >= win.height) return;
+    win.child(.{ .y_off = row, .height = 1 }).fill(.{ .style = style });
+}
