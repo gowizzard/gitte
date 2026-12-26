@@ -46,6 +46,6 @@ Daraus folgt für `gitte`:
 ## Reihenfolge
 
 1. Remote-Status am Branch über die HTTP-API von GitLab und GitHub
-2. Weitere schreibende Git-Aktionen. Seit 2026-12-26 gibt es Commit mit Auswahl einzelner Dateien, Push, Pull mit Merge und Konfliktanzeige, Branch wechseln und anlegen sowie Verwerfen. Es fehlen Fetch, letzten Commit korrigieren, Stash anlegen und zurückholen, Branch mergen und löschen. Bewusst nicht geplant: Rebase mit Umsortieren, Cherry-Pick, Tags anlegen, Bisect, Submodule.
+2. Schreibende Git-Aktionen. Seit 2026-12-26 gibt es Commit mit Auswahl einzelner Dateien, letzten Commit korrigieren, Push, Fetch, Pull und Merge mit Konfliktanzeige, Branch wechseln, anlegen, mergen und löschen, Stash sowie Verwerfen. Bewusst nicht geplant (Entscheidung mit Jonas Kwiedor, 2026-12-26): Rebase mit Umsortieren, Cherry-Pick, Tags anlegen, Bisect, Submodule, Auswahl einzelner Zeilen.
 3. Steuerung von außen: Befehle ohne Oberfläche mit `--json` sowie `reload` und `select` für ein laufendes `gitte` gibt es seit 2026-12-26, siehe `docs/architecture.md`. Offen: Diff, Branch-Liste und Commit-Dialog von außen öffnen.
 4. Review-Kommentare mit Rückkanal zum Agenten

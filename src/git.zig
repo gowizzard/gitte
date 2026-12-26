@@ -86,6 +86,7 @@ pub const Merge = struct {
 
 pub const diverged = "both sides changed, this needs a merge";
 pub const invalid_name = "that is not a valid branch name";
+pub const no_stash = "that stash no longer exists";
 
 pub const Outcome = struct {
     ok: bool,
@@ -177,11 +178,88 @@ pub const Repo = struct {
         return self.act(arena, &.{ "git", "switch", "--create", branch });
     }
 
-    pub fn discard(self: Repo, arena: Allocator, path: []const u8) Error!Outcome {
-        const spec = try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path});
+    pub fn inHead(self: Repo, arena: Allocator, path: []const u8) Error!bool {
         const object = try std.fmt.allocPrint(arena, "HEAD:{s}", .{path});
         const known = try self.act(arena, &.{ "git", "cat-file", "-e", object });
-        if (known.ok) {
+        return known.ok;
+    }
+
+    pub fn fetch(self: Repo, arena: Allocator) Error!Outcome {
+        return self.act(arena, &.{ "git", "fetch", "--all", "--prune", "--quiet" });
+    }
+
+    pub fn fetchQuietly(self: Repo, arena: Allocator) Error!Outcome {
+        return self.act(arena, &.{
+            "git", "-c", "core.sshCommand=ssh -o BatchMode=yes", "fetch", "--all", "--prune", "--quiet",
+        });
+    }
+
+    pub fn isPushed(self: Repo, arena: Allocator) Error!bool {
+        const upstream = try self.act(arena, &.{ "git", "rev-parse", "--verify", "--quiet", "@{upstream}" });
+        if (!upstream.ok) return false;
+        const contained = try self.act(arena, &.{ "git", "merge-base", "--is-ancestor", "HEAD", "@{upstream}" });
+        return contained.ok;
+    }
+
+    pub fn amend(self: Repo, arena: Allocator, message: ?[]const u8, paths: ?[]const []const u8) Error!Outcome {
+        if (try self.isPushed(arena)) return .{ .ok = false, .text = "that commit is already pushed, make a new one" };
+        var add: std.ArrayList([]const u8) = .empty;
+        try add.appendSlice(arena, &.{ "git", "add", "-A" });
+        if (paths) |list| {
+            try add.append(arena, "--");
+            try add.appendSlice(arena, list);
+        }
+        if (paths == null or paths.?.len > 0) {
+            const staged = try self.act(arena, add.items);
+            if (!staged.ok) return staged;
+        }
+        const text = message orelse return self.act(arena, &.{ "git", "commit", "--amend", "--no-edit" });
+        const body = std.mem.trim(u8, run(arena, self.io, self.root, &.{ "git", "log", "-1", "--format=%b" }) catch "", "\r\n ");
+        if (body.len == 0) return self.act(arena, &.{ "git", "commit", "--amend", "-m", text });
+        return self.act(arena, &.{ "git", "commit", "--amend", "-m", text, "-m", body });
+    }
+
+    pub fn stashPush(self: Repo, arena: Allocator, name: []const u8) Error!Outcome {
+        if (name.len == 0) return self.act(arena, &.{ "git", "stash", "push", "--include-untracked" });
+        return self.act(arena, &.{ "git", "stash", "push", "--include-untracked", "-m", name });
+    }
+
+    fn stashRef(self: Repo, arena: Allocator, hash: []const u8) Error!?[]const u8 {
+        const out = run(arena, self.io, self.root, &.{ "git", "stash", "list", "--format=%H" }) catch |err| switch (err) {
+            error.GitFailed => return null,
+            else => |e| return e,
+        };
+        var lines = std.mem.tokenizeAny(u8, out, "\r\n");
+        var index: usize = 0;
+        while (lines.next()) |line| : (index += 1) {
+            if (std.mem.eql(u8, line, hash)) return try std.fmt.allocPrint(arena, "stash@{{{d}}}", .{index});
+        }
+        return null;
+    }
+
+    pub fn stashPop(self: Repo, arena: Allocator, hash: []const u8) Error!Outcome {
+        const ref = try self.stashRef(arena, hash) orelse return .{ .ok = false, .text = no_stash };
+        return self.act(arena, &.{ "git", "stash", "pop", ref });
+    }
+
+    pub fn stashDrop(self: Repo, arena: Allocator, hash: []const u8) Error!Outcome {
+        const ref = try self.stashRef(arena, hash) orelse return .{ .ok = false, .text = no_stash };
+        return self.act(arena, &.{ "git", "stash", "drop", ref });
+    }
+
+    pub fn mergeBranch(self: Repo, arena: Allocator, branch: []const u8) Error!Outcome {
+        if (branch.len == 0 or branch[0] == '-') return .{ .ok = false, .text = invalid_name };
+        return self.act(arena, &.{ "git", "merge", "--no-edit", branch });
+    }
+
+    pub fn deleteBranch(self: Repo, arena: Allocator, branch: []const u8) Error!Outcome {
+        if (branch.len == 0 or branch[0] == '-') return .{ .ok = false, .text = invalid_name };
+        return self.act(arena, &.{ "git", "branch", "--delete", "--", branch });
+    }
+
+    pub fn discard(self: Repo, arena: Allocator, path: []const u8) Error!Outcome {
+        const spec = try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path});
+        if (try self.inHead(arena, path)) {
             return self.act(arena, &.{ "git", "restore", "--source=HEAD", "--staged", "--worktree", "--", spec });
         }
         const unstaged = try self.act(arena, &.{ "git", "rm", "--cached", "--force", "--quiet", "--ignore-unmatch", "--", spec });
@@ -410,10 +488,18 @@ pub fn explain(output: []const u8) []const u8 {
     if (std.mem.find(u8, output, "Automatic merge failed") != null) {
         return "merge stopped, fix the conflicts and commit";
     }
+    if (std.mem.find(u8, output, "CONFLICT") != null) {
+        return "it conflicts with your changes, fix the files by hand";
+    }
+    if (std.mem.find(u8, output, "not fully merged") != null) {
+        return "that branch has commits that are nowhere else, merge it first";
+    }
+    if (std.mem.find(u8, output, "not something we can merge") != null) return "there is no branch with that name";
+    if (std.mem.find(u8, output, "you have unmerged files") != null) return "finish or abort the merge first";
     if (std.mem.find(u8, output, "would be overwritten") != null) {
         return "commit or discard your changes first";
     }
-    if (std.mem.find(u8, output, "already used by worktree") != null or std.mem.find(u8, output, "already checked out") != null) {
+    if (std.mem.find(u8, output, "used by worktree") != null or std.mem.find(u8, output, "already checked out") != null) {
         return "that branch is open in another worktree";
     }
     if (std.mem.find(u8, output, "already exists") != null) return "a branch with that name already exists";
@@ -813,4 +899,19 @@ test "explain names the cases of switch, branch and merge" {
         explain("CONFLICT (content): Merge conflict in src/money.ts\nAutomatic merge failed; fix conflicts and then commit the result.\n"),
     );
     try testing.expectEqualStrings("no merge is in progress", explain("fatal: There is no merge to abort (MERGE_HEAD missing).\n"));
+}
+
+test "explain names the cases of stash and delete" {
+    try testing.expectEqualStrings(
+        "it conflicts with your changes, fix the files by hand",
+        explain("Auto-merging src/a.ts\nCONFLICT (content): Merge conflict in src/a.ts\nThe stash entry is kept in case you need it again.\n"),
+    );
+    try testing.expectEqualStrings(
+        "that branch has commits that are nowhere else, merge it first",
+        explain("error: the branch 'spike' is not fully merged\nhint: If you are sure you want to delete it, run 'git branch -D spike'\n"),
+    );
+    try testing.expectEqualStrings(
+        "that branch is open in another worktree",
+        explain("error: cannot delete branch 'feature/search' used by worktree at '/tmp/shop-search'\n"),
+    );
 }

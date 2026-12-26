@@ -32,7 +32,11 @@ const usage =
     \\  commit         commit all uncommitted changes
     \\  push           push the current branch
     \\  pull           pull the current branch
+    \\  fetch          ask the remotes for new commits
     \\  switch         switch to a branch or create one
+    \\  merge          merge a branch into the current one
+    \\  delete         delete a local branch
+    \\  stash          set changes aside or bring them back
     \\  discard        throw away the changes of files
     \\  abort          abort a merge that stopped at conflicts
     \\

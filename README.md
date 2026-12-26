@@ -44,6 +44,9 @@ In Rex öffnet sich der Diff als Floating Pane über `gitte`. Außerhalb von Rex
 | `c` | alle offenen Änderungen committen |
 | `p` | den aktuellen Branch pushen |
 | `u` | pullen |
+| `e` | den letzten Commit korrigieren, solange er nicht gepusht ist |
+| `z` | offene Änderungen beiseitelegen, auf einem Stash: ihn zurückholen |
+| `r` | vom Remote holen und neu laden |
 
 - **Commit:** `c` öffnet unten eine Leiste für die Nachricht, `gitte` startet dafür keinen Editor. Ohne Auswahl enthält der Commit alle offenen Änderungen, auch neue Dateien. Hooks und Signaturen gelten wie in der Shell.
 - **Dateien auswählen:** In der Dateiliste der offenen Änderungen hat jede Datei ein Häkchen. Ein Tipp auf das Häkchen oder die Leertaste nimmt sie aus dem Commit heraus (`○`) oder wieder hinein (`✓`). Abgewählte Dateien bleiben unverändert liegen. Nach dem Commit sind wieder alle ausgewählt.
@@ -51,14 +54,20 @@ In Rex öffnet sich der Diff als Floating Pane über `gitte`. Außerhalb von Rex
 - **Pull:** Lässt sich dein Branch ohne Merge vorspulen, passiert das sofort. Haben beide Seiten neue Commits, fragt `gitte`, ob es mergen soll.
 - **Konflikte:** Hält der Merge an, steht das rot im Kopf, und die betroffenen Dateien tragen ein `!`. Du oder ein Agent behebt sie in den Dateien, `gitte` erkennt das an den verschwundenen Konfliktmarkern. Danach schließt `c` den Merge ab. `a` bricht ihn ab und stellt den Stand vor dem Pull wieder her.
 
+- **Letzten Commit korrigieren:** `e` öffnet die Nachricht des letzten Commits zum Ändern. Offene Änderungen kommen mit hinein, abgewählte Dateien nicht. Ist der Commit schon gepusht, lehnt `gitte` das ab.
+- **Stash:** `z` legt alle offenen Änderungen beiseite, auch neue Dateien, auf Wunsch mit Namen. Stashes stehen im Graph; `z` auf einem Stash holt ihn zurück und entfernt ihn, `x` löscht ihn.
+- **Aktualität:** Beim Start holt `gitte` im Hintergrund vom Remote, damit `↓` stimmt. Dabei fragt es nie nach einem Passwort; klappt es nicht, bleibt die Anzeige beim letzten Stand.
+
 ### Branches
 
 | Taste | Wirkung |
 |---|---|
 | `s` | zum Branch des ausgewählten Commits oder Listeneintrags wechseln |
+| `m` | diesen Branch in den aktuellen mergen |
+| `x` | diesen Branch lokal löschen |
 | `n` | neuen Branch am ausgewählten Commit anlegen und dorthin wechseln |
 
-Mit Maus oder Finger: Hat der ausgewählte Commit einen anderen Branch, zeigt die Detailansicht einen Knopf zum Wechseln. `+ New branch` steht oben in der Branch-Liste. Ein Branch, den es nur auf dem Remote gibt, wird beim Wechseln lokal angelegt. Offene Änderungen kommen mit, solange der Wechsel sie nicht überschreiben würde.
+Mit Maus oder Finger: Die Detailansicht zeigt zu jeder ausgewählten Zeile die passenden Knöpfe, zum Beispiel `switch`, `merge` und `delete` an einem Commit mit anderem Branch, `apply` und `delete` an einem Stash, `amend` am letzten Commit. `+ New branch` steht oben in der Branch-Liste. Löschen geht nur, wenn die Commits des Branches noch woanders liegen, der Branch auf dem Remote bleibt bestehen. Ein Branch, den es nur auf dem Remote gibt, wird beim Wechseln lokal angelegt. Offene Änderungen kommen mit, solange der Wechsel sie nicht überschreiben würde.
 
 ### Änderungen verwerfen
 
@@ -102,6 +111,11 @@ Alles, was die Oberfläche kann, gibt es auch als Befehl ohne Oberfläche. So ar
 | `gitte switch BRANCH` | zu einem Branch wechseln, mit `-c` einen neuen anlegen |
 | `gitte discard PATH...` | die Änderungen dieser Dateien verwerfen |
 | `gitte abort` | einen Merge abbrechen, der an Konflikten angehalten hat |
+| `gitte merge BRANCH` | einen Branch in den aktuellen mergen |
+| `gitte delete BRANCH` | einen lokalen Branch löschen |
+| `gitte stash`, `gitte stash apply [INDEX]`, `gitte stash drop INDEX` | Änderungen beiseitelegen, zurückholen, löschen |
+| `gitte commit --amend [-m MESSAGE]` | den letzten Commit korrigieren |
+| `gitte fetch` | vom Remote holen, ohne etwas zu ändern |
 | `gitte reload` | jedes offene `gitte` für dieses Repository lädt neu |
 | `gitte select REVISION` | jedes offene `gitte` wählt diesen Commit aus |
 

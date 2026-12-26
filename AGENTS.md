@@ -8,7 +8,7 @@ Git-Client für das Terminal mit Commit-Graph, Worktrees und Branches, gebaut f�
 - `zig build test`: führt alle Tests aus
 - `zig build run -- <path>`: startet gitte für ein Repository
 - `gitte show [REVISION]`: zeigt Änderungen, in Rex als Floating Pane
-- `gitte status|log|branches|diff|commit|push|pull|switch|discard|abort --json`: dieselben Aktionen ohne Oberfläche, für Agenten
+- `gitte status|log|branches|diff|commit|push|pull|fetch|switch|merge|delete|stash|discard|abort --json`: dieselben Aktionen ohne Oberfläche, für Agenten
 - `gitte reload`, `gitte select REVISION`: steuern ein offenes gitte
 
 ## Regeln

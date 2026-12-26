@@ -5,7 +5,7 @@ const gitte = @import("gitte");
 const git = gitte.git;
 const control = @import("control.zig");
 
-pub const Command = enum { status, log, branches, diff, commit, push, pull, @"switch", discard, abort, reload, select };
+pub const Command = enum { status, log, branches, diff, commit, push, pull, @"switch", merge, delete, discard, abort, stash, fetch, reload, select };
 
 const Options = struct {
     path: []const u8 = ".",
@@ -17,6 +17,7 @@ const Options = struct {
     paths: []const []const u8 = &.{},
     create: bool = false,
     merge: bool = false,
+    amend: bool = false,
 };
 
 const global_options =
@@ -100,11 +101,16 @@ fn help(command: Command) []const u8 {
         \\  gitte commit -m "docs: add setup notes" README.md docs/setup.md
         \\  gitte commit -m "docs: describe the release" --json
         \\
+        \\  gitte commit --amend -m "fix: round totals to full cents"
+        \\
         \\Usage:
         \\  gitte commit -m MESSAGE [PATH...] [options]
+        \\  gitte commit --amend [-m MESSAGE] [PATH...] [options]
         \\
         \\Options:
         \\  -m, --message MESSAGE  use MESSAGE as the commit message
+        \\      --amend            add the changes to the last commit instead of making
+        \\                         a new one, only while that commit is not pushed
         \\
         ++ global_options,
         .push =>
@@ -185,6 +191,67 @@ fn help(command: Command) []const u8 {
         \\
         \\Options:
         \\  -c, --create   create BRANCH and switch to it
+        \\
+        ++ global_options,
+        .merge =>
+        \\Merge a branch into the current one. When the merge stops at conflicts,
+        \\gitte status lists them: fix the files and run gitte commit, or run
+        \\gitte abort.
+        \\
+        \\Examples:
+        \\  gitte merge feature/search
+        \\  gitte merge origin/main --json
+        \\
+        \\Usage:
+        \\  gitte merge BRANCH [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .delete =>
+        \\Delete a local branch. This fails when the branch has commits that are
+        \\on no other branch, so nothing is lost. The remote branch stays.
+        \\
+        \\Examples:
+        \\  gitte delete fix/rounding
+        \\
+        \\Usage:
+        \\  gitte delete BRANCH [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .stash =>
+        \\Set all uncommitted changes aside, including new files, or bring a
+        \\stash back. INDEX counts from 0, the newest stash, as gitte status and
+        \\the graph show them. apply removes the stash once it is back.
+        \\
+        \\Examples:
+        \\  gitte stash
+        \\  gitte stash -m "half-done search"
+        \\  gitte stash apply
+        \\  gitte stash drop 1
+        \\
+        \\Usage:
+        \\  gitte stash [-m NAME] [options]
+        \\  gitte stash apply [INDEX] [options]
+        \\  gitte stash drop INDEX [options]
+        \\
+        \\Options:
+        \\  -m, --message NAME  name the stash
+        \\
+        ++ global_options,
+        .fetch =>
+        \\Ask every remote for new commits and branches. Nothing in your branches
+        \\or files changes; status and branches show the new distance afterwards.
+        \\
+        \\Examples:
+        \\  gitte fetch
+        \\
+        \\Usage:
+        \\  gitte fetch [options]
+        \\
+        \\Options:
         \\
         ++ global_options,
         .discard =>
@@ -291,6 +358,10 @@ pub fn run(init: std.process.Init, command: Command, args: []const [:0]const u8)
         .push => try push(context),
         .pull => try pull(context),
         .@"switch" => try switchBranch(context),
+        .merge => try mergeBranch(context),
+        .delete => try deleteBranch(context),
+        .stash => try stash(context),
+        .fetch => try fetch(context),
         .discard => try discard(context),
         .abort => try abort(context),
         .reload => try reload(context),
@@ -312,7 +383,9 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
             options.help = true;
         } else if (std.mem.eql(u8, arg, "-C")) {
             options.path = value(arena, io, options.json, args, &index);
-        } else if (command == .commit and (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--message"))) {
+        } else if (command == .commit and std.mem.eql(u8, arg, "--amend")) {
+            options.amend = true;
+        } else if ((command == .commit or command == .stash) and (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--message"))) {
             options.message = value(arena, io, options.json, args, &index);
         } else if (command == .log and (std.mem.eql(u8, arg, "-n") or std.mem.eql(u8, arg, "--limit"))) {
             const text = value(arena, io, options.json, args, &index);
@@ -322,7 +395,7 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
             options.merge = true;
         } else if (command == .@"switch" and (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--create"))) {
             options.create = true;
-        } else if ((command == .commit or command == .discard or command == .@"switch") and arg.len > 0 and arg[0] != '-') {
+        } else if (takesNames(command) and arg.len > 0 and arg[0] != '-') {
             paths.append(arena, arg) catch failWith(arena, io, options.json, "out of memory");
         } else if ((command == .diff or command == .select) and options.revision == null and arg.len > 0 and arg[0] != '-') {
             options.revision = arg;
@@ -335,6 +408,13 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
     }
     options.paths = paths.items;
     return options;
+}
+
+fn takesNames(command: Command) bool {
+    return switch (command) {
+        .commit, .discard, .@"switch", .merge, .delete, .stash => true,
+        else => false,
+    };
 }
 
 fn value(arena: Allocator, io: Io, json: bool, args: []const [:0]const u8, index: *usize) []const u8 {
@@ -464,6 +544,7 @@ fn diff(context: Context) !void {
 fn commit(context: Context) !void {
     const arena = context.arena;
     const message = std.mem.trim(u8, context.options.message orelse "", " \t\r\n");
+    if (context.options.amend) return amend(context, message);
     if (message.len == 0) context.fail("commit needs a message, use -m MESSAGE", .{});
     const merge = try context.repo.mergeState(arena);
     if (merge.conflicts.len > 0) context.fail("fix the conflicts first, {d} left, see gitte status", .{merge.conflicts.len});
@@ -484,6 +565,85 @@ fn commit(context: Context) !void {
         worktree.branch orelse "a detached commit",
     });
     try context.emit(.{ .ok = true, .commit = head, .branch = worktree.branch, .message = message }, text);
+}
+
+fn amend(context: Context, message: []const u8) !void {
+    const arena = context.arena;
+    const merge = try context.repo.mergeState(arena);
+    if (merge.active) context.fail("finish or abort the merge first", .{});
+    const paths: ?[]const []const u8 = if (context.options.paths.len > 0) context.options.paths else null;
+    const outcome = try context.repo.amend(arena, if (message.len > 0) message else null, paths);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const head = std.mem.trim(u8, try git.run(arena, context.io, context.repo.root, &.{ "git", "rev-parse", "HEAD" }), "\r\n");
+    const text = try std.fmt.allocPrint(arena, "changed the last commit, now {s}\n", .{head[0..@min(head.len, 7)]});
+    try context.emit(.{ .ok = true, .commit = head, .amended = true }, text);
+}
+
+fn mergeBranch(context: Context) !void {
+    const arena = context.arena;
+    const names = context.options.paths;
+    if (names.len != 1) context.fail("merge takes one branch, see gitte branches", .{});
+    const outcome = try context.repo.mergeBranch(arena, names[0]);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const worktree = try context.current();
+    const text = try std.fmt.allocPrint(arena, "merged {s} into {s}\n", .{ names[0], worktree.branch orelse "this commit" });
+    try context.emit(.{ .ok = true, .merged = names[0], .head = worktree.head }, text);
+}
+
+fn deleteBranch(context: Context) !void {
+    const arena = context.arena;
+    const names = context.options.paths;
+    if (names.len != 1) context.fail("delete takes one branch, see gitte branches", .{});
+    const outcome = try context.repo.deleteBranch(arena, names[0]);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const text = try std.fmt.allocPrint(arena, "deleted {s}\n", .{names[0]});
+    try context.emit(.{ .ok = true, .deleted = names[0] }, text);
+}
+
+fn stash(context: Context) !void {
+    const arena = context.arena;
+    const words = context.options.paths;
+    if (words.len == 0) {
+        if (!try context.repo.hasChanges(arena)) context.fail("nothing to set aside", .{});
+        const outcome = try context.repo.stashPush(arena, std.mem.trim(u8, context.options.message orelse "", " \t\r\n"));
+        _ = context.tell(.reload);
+        if (!outcome.ok) context.fail("{s}", .{outcome.text});
+        return context.emit(.{ .ok = true, .stashed = true }, "set the changes aside\n");
+    }
+    const apply = std.mem.eql(u8, words[0], "apply");
+    const drop = std.mem.eql(u8, words[0], "drop");
+    if ((!apply and !drop) or words.len > 2) context.fail("see gitte stash --help", .{});
+    if (drop and words.len != 2) context.fail("drop needs the index of a stash, see gitte status", .{});
+    const index = if (words.len == 2)
+        std.fmt.parseInt(usize, words[1], 10) catch context.fail("{s} is not a stash index", .{words[1]})
+    else
+        0;
+    const list = try context.repo.stashes(arena);
+    if (index >= list.len) context.fail("there is no stash {d}", .{index});
+    const outcome = if (apply)
+        try context.repo.stashPop(arena, list[index].hash)
+    else
+        try context.repo.stashDrop(arena, list[index].hash);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const text = try std.fmt.allocPrint(arena, "{s} stash {d}: {s}\n", .{
+        if (apply) "brought back" else "deleted",
+        index,
+        list[index].subject,
+    });
+    try context.emit(.{ .ok = true, .index = index, .subject = list[index].subject }, text);
+}
+
+fn fetch(context: Context) !void {
+    const outcome = try context.repo.fetch(context.arena);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const worktree = try context.current();
+    const text = try std.fmt.allocPrint(context.arena, "fetched, {d} ahead, {d} behind\n", .{ worktree.status.ahead, worktree.status.behind });
+    try context.emit(.{ .ok = true, .ahead = worktree.status.ahead, .behind = worktree.status.behind }, text);
 }
 
 fn push(context: Context) !void {

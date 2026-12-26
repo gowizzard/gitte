@@ -32,6 +32,7 @@ const Event = union(enum) {
     winsize: vaxis.Winsize,
     color_report: Color.Report,
     control,
+    refresh,
 };
 
 const Focus = enum { sidebar, graph, files };
@@ -45,6 +46,9 @@ const Action = enum {
     new_branch,
     discard,
     abort_merge,
+    merge_branch,
+    amend,
+    stash,
     reload,
     quit,
     close_diff,
@@ -74,10 +78,15 @@ const Input = struct {
     subject_buf: [256]u8 = undefined,
     subject_len: usize = 0,
 
-    const Kind = enum { commit, branch, discard, merge, abort };
+    fresh: bool = false,
+
+    const Kind = enum { commit, branch, discard, merge, abort, amend, stash, merge_branch, delete_branch, drop_stash };
 
     fn asks(self: *const Input) bool {
-        return self.kind == .commit or self.kind == .branch;
+        return switch (self.kind) {
+            .commit, .branch, .amend, .stash => true,
+            else => false,
+        };
     }
 
     fn subject(self: *const Input) []const u8 {
@@ -95,13 +104,19 @@ const Input = struct {
             .commit => "commit",
             .branch => "create",
             .discard => "discard",
-            .merge => "merge",
+            .merge, .merge_branch => "merge",
             .abort => "abort merge",
+            .amend => "save",
+            .stash => "stash",
+            .delete_branch, .drop_stash => "delete",
         };
     }
 
     fn destructive(self: *const Input) bool {
-        return self.kind == .discard or self.kind == .abort;
+        return switch (self.kind) {
+            .discard, .abort, .delete_branch, .drop_stash => true,
+            else => false,
+        };
     }
 
     fn text(self: *const Input) []const u8 {
@@ -285,6 +300,11 @@ pub const App = struct {
             self.inbox = self.gpa.dupe(u8, control.inboxPath(arena, control_dir, process_id) catch break :listen) catch break :listen;
             watcher = self.io.concurrent(control.watch, .{ self.io, self.inbox, @as(*anyopaque, self), App.wake }) catch null;
         }
+        var fetcher: ?std.Io.Future(void) = null;
+        if (self.start == .browse) {
+            fetcher = self.io.concurrent(App.fetchInBackground, .{ self.repo, @as(*anyopaque, self) }) catch null;
+        }
+        defer if (fetcher) |*task| task.cancel(self.io);
         defer {
             if (watcher) |*task| task.cancel(self.io);
             if (control_dir.len > 0) {
@@ -312,6 +332,15 @@ pub const App = struct {
             try vx.render(tty.writer());
         }
         self.rex.close(self.frame_arena.allocator());
+    }
+
+    fn fetchInBackground(repo: git.Repo, context: *anyopaque) void {
+        var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        const outcome = repo.fetchQuietly(arena_state.allocator()) catch return;
+        if (!outcome.ok) return;
+        const self: *App = @ptrCast(@alignCast(context));
+        _ = self.loop.tryPostEvent(.refresh) catch {};
     }
 
     fn wake(context: *anyopaque) void {
@@ -544,6 +573,77 @@ pub const App = struct {
         return false;
     }
 
+    fn headCommit(self: *const App) ?git.Commit {
+        const current = self.currentWorktree() orelse return null;
+        const index = self.findCommit(current.head) orelse return null;
+        return self.commits[index];
+    }
+
+    fn canAmend(self: *const App) bool {
+        const current = self.currentWorktree() orelse return false;
+        if (current.branch == null or self.merge.active) return false;
+        if (current.status.upstream and current.status.ahead == 0) return false;
+        return self.headCommit() != null;
+    }
+
+    fn onHead(self: *const App) bool {
+        const current = self.currentWorktree() orelse return false;
+        if (self.commits.len == 0) return false;
+        const commit = self.commits[self.selected];
+        return commit.kind == .commit and std.mem.eql(u8, commit.hash, current.head);
+    }
+
+    fn rowActions(self: *App) []const Hint {
+        const arena = self.frame_arena.allocator();
+        var list: std.ArrayList(Hint) = .empty;
+        if (self.commits.len == 0 or self.focus == .sidebar) return &.{};
+        const commit = self.commits[self.selected];
+        switch (commit.kind) {
+            .changes => if (!self.merge.active) {
+                list.append(arena, .{ .key = "z", .label = "stash", .action = .stash }) catch return &.{};
+            },
+            .stash => list.appendSlice(arena, &.{
+                .{ .key = "z", .label = "apply", .action = .stash },
+                .{ .key = "x", .label = "delete", .action = .discard },
+            }) catch return &.{},
+            .commit => {
+                if (self.switchTarget()) |target| {
+                    list.append(arena, .{ .key = "s", .label = "switch", .action = .switch_branch }) catch return &.{};
+                    if (!self.merge.active) list.append(arena, .{ .key = "m", .label = "merge", .action = .merge_branch }) catch return &.{};
+                    if (!self.isRemoteOnly(target)) list.append(arena, .{ .key = "x", .label = "delete", .action = .discard }) catch return &.{};
+                }
+                if (self.onHead() and self.canAmend()) {
+                    list.append(arena, .{ .key = "e", .label = "amend", .action = .amend }) catch return &.{};
+                }
+            },
+        }
+        return list.items;
+    }
+
+    fn drawButtons(self: *App, win: Window, y: u16, origin_x: u16, origin_y: u16) u16 {
+        const actions = self.rowActions();
+        var total: u16 = 0;
+        for (actions) |hint| total += win.gwidth(hint.label) + 3;
+        if (actions.len == 0 or total + 1 > win.width) return 0;
+        var col = win.width - total;
+        for (actions, 0..) |hint, index| {
+            const width = win.gwidth(hint.label) + 2;
+            const danger = std.mem.eql(u8, hint.label, "delete");
+            const primary = index == 0;
+            win.child(.{ .x_off = col, .y_off = y, .width = width, .height = 1 }).fill(.{ .style = .{
+                .bg = if (primary) self.theme.accent() else self.theme.selection(false),
+            } });
+            _ = put(win, col + 1, y, width, hint.label, .{
+                .fg = if (primary) .{ .rgb = self.theme.bg } else if (danger) self.theme.negative() else .default,
+                .bg = if (primary) self.theme.accent() else self.theme.selection(false),
+                .bold = primary,
+            });
+            if (hint.action) |action| self.addHit(origin_x + col, origin_x + col + width, origin_y + y, action);
+            col += width + 1;
+        }
+        return total;
+    }
+
     fn toggleFile(self: *App, index: usize) !void {
         if (!self.picking()) return;
         const details = self.details orelse return;
@@ -612,6 +712,7 @@ pub const App = struct {
             .key_press => |key| try self.handleKey(key),
             .mouse => |mouse| try self.handleMouse(mouse),
             .control => try self.handleControl(),
+            .refresh => if (self.input == null and self.diff_view == null) try self.reload(),
         }
     }
 
@@ -670,6 +771,12 @@ pub const App = struct {
             try self.perform(.discard);
         } else if (key.matches('a', .{})) {
             try self.perform(.abort_merge);
+        } else if (key.matches('m', .{})) {
+            try self.perform(.merge_branch);
+        } else if (key.matches('e', .{})) {
+            try self.perform(.amend);
+        } else if (key.matches('z', .{})) {
+            try self.perform(.stash);
         } else if (key.matches('c', .{})) {
             try self.perform(.commit);
         } else if (key.matches('p', .{})) {
@@ -711,13 +818,58 @@ pub const App = struct {
                 self.input = input;
             },
             .discard => {
+                if (self.focus != .files) {
+                    if (self.focus == .graph and self.commits.len > 0 and self.commits[self.selected].kind == .stash) {
+                        var input: Input = .{ .kind = .drop_stash };
+                        input.setSubject(self.commits[self.selected].hash);
+                        self.input = input;
+                        return;
+                    }
+                    const target = self.switchTarget() orelse return;
+                    if (self.isRemoteOnly(target)) return self.setMessage("that branch exists only on the remote", .{});
+                    var input: Input = .{ .kind = .delete_branch };
+                    input.setSubject(target);
+                    self.input = input;
+                    return;
+                }
                 if (self.merge.active) return self.setMessage("abort the merge to throw its changes away", .{});
                 if (!self.onChanges()) return;
                 const details = self.details orelse return;
                 if (self.file_selected >= details.files.len) return;
                 var input: Input = .{ .kind = .discard };
                 input.setSubject(details.files[self.file_selected].path);
+                input.fresh = !(self.repo.inHead(self.frame_arena.allocator(), input.subject()) catch true);
                 self.input = input;
+            },
+            .merge_branch => {
+                if (self.merge.active) return self.setMessage("finish or abort the merge first", .{});
+                const target = self.switchTarget() orelse return self.setMessage("select another branch first", .{});
+                var input: Input = .{ .kind = .merge_branch };
+                input.setSubject(target);
+                self.input = input;
+            },
+            .amend => {
+                if (!self.canAmend()) return self.setMessage("the last commit is already pushed", .{});
+                const head = self.headCommit() orelse return;
+                var input: Input = .{ .kind = .amend };
+                input.append(head.subject);
+                self.input = input;
+            },
+            .stash => {
+                if (self.focus == .graph and self.commits.len > 0 and self.commits[self.selected].kind == .stash) {
+                    var hash_buf: [64]u8 = undefined;
+                    const hash = self.commits[self.selected].hash;
+                    if (hash.len > hash_buf.len) return;
+                    @memcpy(hash_buf[0..hash.len], hash);
+                    self.busy("bringing back…");
+                    const outcome = try self.repo.stashPop(self.frame_arena.allocator(), hash_buf[0..hash.len]);
+                    try self.finish(outcome, "stash is back");
+                    if (outcome.ok) self.selected = 0;
+                    return;
+                }
+                if (self.merge.active) return self.setMessage("finish or abort the merge first", .{});
+                if (!self.hasChanges()) return self.setMessage("nothing to set aside", .{});
+                self.input = .{ .kind = .stash };
             },
             .abort_merge => if (self.merge.active) {
                 self.input = .{ .kind = .abort };
@@ -776,6 +928,51 @@ pub const App = struct {
                         self.busy("aborting…");
                         return self.finish(try self.repo.abortMerge(self.frame_arena.allocator()), "merge aborted");
                     },
+                    .amend => {
+                        if (text.len == 0) return self.setMessage("type a message first", .{});
+                        self.busy("saving…");
+                        const arena = self.frame_arena.allocator();
+                        var paths: ?[]const []const u8 = null;
+                        if (!self.hasChanges()) {
+                            paths = &.{};
+                        } else if (self.skipped.items.len > 0) {
+                            const changes = try self.repo.changes(arena);
+                            var list: std.ArrayList([]const u8) = .empty;
+                            for (changes.files) |file| {
+                                if (!self.isSkipped(file.path)) try list.append(arena, file.path);
+                            }
+                            paths = list.items;
+                        }
+                        const outcome = try self.repo.amend(arena, text, paths);
+                        if (outcome.ok) {
+                            self.input = null;
+                            for (self.skipped.items) |path| self.gpa.free(path);
+                            self.skipped.clearRetainingCapacity();
+                        }
+                        return self.finish(outcome, "last commit changed");
+                    },
+                    .stash => {
+                        self.input = null;
+                        self.busy("setting aside…");
+                        return self.finish(try self.repo.stashPush(self.frame_arena.allocator(), text), "set aside");
+                    },
+                    .merge_branch => {
+                        self.input = null;
+                        self.busy("merging…");
+                        try self.finish(try self.repo.mergeBranch(self.frame_arena.allocator(), input.subject()), "merged");
+                        if (self.merge.active) self.selected = 0;
+                        return;
+                    },
+                    .delete_branch => {
+                        self.input = null;
+                        self.busy("deleting…");
+                        return self.finish(try self.repo.deleteBranch(self.frame_arena.allocator(), input.subject()), "branch deleted");
+                    },
+                    .drop_stash => {
+                        self.input = null;
+                        self.busy("deleting…");
+                        return self.finish(try self.repo.stashDrop(self.frame_arena.allocator(), input.subject()), "stash deleted");
+                    },
                 }
                 if (text.len == 0) return self.setMessage("type a message first", .{});
                 self.busy("committing…");
@@ -831,10 +1028,8 @@ pub const App = struct {
             .next_file => if (self.diff_view) |*view| view.nextFile(),
             .previous_file => if (self.diff_view) |*view| view.previousFile(),
             .reload => {
-                self.reportStatus(.working);
-                try self.reload();
-                self.reportStatus(.idle);
-                self.setMessage("reloaded", .{});
+                self.busy("fetching…");
+                try self.finish(try self.repo.fetch(self.frame_arena.allocator()), "fetched");
             },
         }
     }
@@ -1059,8 +1254,14 @@ pub const App = struct {
         const left_out: u32 = if (self.merge.active) 0 else @intCast(@min(self.skipped.items.len, count));
 
         const body: []const u8 = switch (input.kind) {
-            .commit, .branch => input.text(),
-            .discard => std.fmt.allocPrint(arena, "{s} goes back to the last commit. This cannot be undone.", .{input.subject()}) catch return,
+            .commit, .branch, .amend, .stash => input.text(),
+            .discard => if (input.fresh)
+                std.fmt.allocPrint(arena, "{s} is new and will be deleted. This cannot be undone.", .{input.subject()}) catch return
+            else
+                std.fmt.allocPrint(arena, "{s} goes back to the last commit. This cannot be undone.", .{input.subject()}) catch return,
+            .merge_branch => std.fmt.allocPrint(arena, "Merge {s} into {s}?", .{ input.subject(), branch }) catch return,
+            .delete_branch => std.fmt.allocPrint(arena, "{s} is deleted on this computer. The remote branch stays.", .{input.subject()}) catch return,
+            .drop_stash => "The changes in this stash are gone for good.",
             .merge => std.fmt.allocPrint(arena, "Both sides have new commits. Merge the remote ones into {s}?", .{branch}) catch return,
             .abort => std.fmt.allocPrint(arena, "{s} goes back to where it was before the pull.", .{branch}) catch return,
         };
@@ -1102,6 +1303,11 @@ pub const App = struct {
                 " 1 change "
             else
                 std.fmt.allocPrint(arena, " {d} changes ", .{count}) catch return,
+            .amend => if (count == 0)
+                " message only "
+            else
+                std.fmt.allocPrint(arena, " adds {d} of {d} changes ", .{ count - left_out, count }) catch return,
+            .stash => std.fmt.allocPrint(arena, " {d} changes ", .{count}) catch return,
             .branch => if (input.subject_len >= 7)
                 std.fmt.allocPrint(arena, " from {s} ", .{input.subject()[0..7]}) catch return
             else
@@ -1115,6 +1321,11 @@ pub const App = struct {
                 fit(arena, sheet, branch, inner -| (25 + summary_width)),
             }) catch return,
             .branch => " New branch ",
+            .amend => " Change the last commit ",
+            .stash => " Set changes aside ",
+            .merge_branch => " Merge a branch ",
+            .delete_branch => " Delete branch ",
+            .drop_stash => " Delete stash ",
             .discard => " Discard changes ",
             .merge => " Pull needs a merge ",
             .abort => " Abort the merge ",
@@ -1130,7 +1341,11 @@ pub const App = struct {
         const text_x: u16 = if (asks) 3 else 2;
         if (asks) sheet.child(.{ .x_off = 2, .y_off = line, .width = inner, .height = field_rows }).fill(.{ .style = .{ .bg = field_bg } });
         if (asks and input.len == 0) {
-            const placeholder: []const u8 = if (input.kind == .branch) "Name, for example fix/login" else "What did you change?";
+            const placeholder: []const u8 = switch (input.kind) {
+                .branch => "Name, for example fix/login",
+                .stash => "Name, optional",
+                else => "What did you change?",
+            };
             _ = put(sheet, 3, line, room, fit(arena, sheet, placeholder, room), .{ .fg = self.theme.faint(), .bg = field_bg });
             sheet.showCursor(3, line);
         } else {
@@ -1314,9 +1529,10 @@ pub const App = struct {
             } else &.{
                 .{ .key = "enter", .label = "go to commit", .action = .activate },
                 .{ .key = "s", .label = "switch", .action = .switch_branch },
+                .{ .key = "m", .label = "merge", .action = .merge_branch },
+                .{ .key = "x", .label = "delete", .action = .discard },
                 .{ .key = "n", .label = "new branch", .action = .new_branch },
                 .{ .key = "esc", .label = "close", .action = .toggle_focus },
-                .{ .key = "q", .label = "quit", .action = .quit },
             }) catch return &.{};
             return hints.items;
         }
@@ -1343,7 +1559,7 @@ pub const App = struct {
         } else {
             hints.append(arena, .{ .key = "enter", .label = "open diff", .action = .activate }) catch return &.{};
             if (self.filesAvailable()) hints.append(arena, .{ .key = "→", .label = "files", .action = .focus_files }) catch return &.{};
-            if (self.switchTarget() != null) hints.append(arena, .{ .key = "s", .label = "switch", .action = .switch_branch }) catch return &.{};
+            hints.appendSlice(arena, self.rowActions()) catch return &.{};
             hints.append(arena, .{ .key = "n", .label = "new branch", .action = .new_branch }) catch return &.{};
         }
         if (self.hasChanges() or self.merge.active) hints.append(arena, .{ .key = "c", .label = "commit", .action = .commit }) catch return &.{};
@@ -1353,10 +1569,7 @@ pub const App = struct {
             if (self.canPush()) hints.append(arena, .{ .key = "p", .label = "push", .action = .push }) catch return &.{};
             hints.append(arena, .{ .key = "u", .label = "pull", .action = .pull }) catch return &.{};
         }
-        hints.appendSlice(arena, &.{
-            .{ .key = "tab", .label = "branches", .action = .toggle_focus },
-            .{ .key = "q", .label = "quit", .action = .quit },
-        }) catch return &.{};
+        hints.append(arena, .{ .key = "tab", .label = "branches", .action = .toggle_focus }) catch return &.{};
         return hints.items;
     }
 
@@ -1730,31 +1943,27 @@ pub const App = struct {
         const commit = self.commits[self.selected];
         const width = win.width - 2;
 
+        var buttons_row: u16 = 0;
         if (commit.kind == .changes) {
             _ = put(win, 1, 1, width, "NOT COMMITTED YET", .{ .fg = self.theme.warning(), .bold = true });
+            if (win.width >= 30) _ = self.drawButtons(win, 1, origin_x, origin_y);
         } else {
             const name: []const u8 = if (commit.kind == .stash) "stash" else commit.short();
             var col = put(win, 1, 1, width, name, .{ .fg = self.theme.accent(), .bold = true });
             col = put(win, col + 1, 1, width -| col, commit.author, .{ .fg = self.theme.muted() });
             _ = put(win, col + 1, 1, width -| col, commit.age, .{ .fg = self.theme.faint() });
-            if (self.switchTarget() != null and win.width >= 20) {
-                const label = " switch ";
-                const button_x = win.width - 1 - win.gwidth(label);
-                _ = put(win, button_x, 1, win.width, label, .{
-                    .fg = .{ .rgb = self.theme.bg },
-                    .bg = self.theme.accent(),
-                    .bold = true,
-                });
-                self.addHit(origin_x + button_x -| 1, origin_x + win.width, origin_y + 1, .switch_branch);
+            if (win.height >= 6 and self.rowActions().len > 0) {
+                if (self.drawButtons(win, 2, origin_x, origin_y) > 0) buttons_row = 1;
             }
         }
 
         if (win.height < 4) return;
-        var y: u16 = 2;
-        if (commit.kind != .changes) {
-            const subject_area = win.child(.{ .x_off = 1, .y_off = 2, .width = width, .height = @min(2, win.height - 2) });
-            const subject_end = subject_area.print(&.{.{ .text = commit.subject, .style = .{ .bold = true } }}, .{ .wrap = .word });
-            y = 3 + @as(u16, @min(subject_end.row, 1));
+        var y: u16 = 2 + buttons_row;
+        if (commit.kind != .changes and y < win.height) {
+            const subject_rows: u16 = if (buttons_row > 0) 1 else 2;
+            const subject_area = win.child(.{ .x_off = 1, .y_off = y, .width = width, .height = @min(subject_rows, win.height - y) });
+            const subject_end = subject_area.print(&.{.{ .text = commit.subject, .style = .{ .bold = true } }}, .{ .wrap = if (buttons_row > 0) .none else .word });
+            y += 1 + @as(u16, @min(subject_end.row, subject_rows - 1));
         }
 
         const details = self.details orelse return;
@@ -1926,6 +2135,7 @@ pub const App = struct {
         if (commit.kind == .changes) {
             _ = put(win, x, 0, width, "NOT COMMITTED YET", .{ .fg = self.theme.warning(), .bold = true });
             _ = put(win, x, 1, width, "Changes in your working folder.", .{ .fg = self.theme.muted() });
+            _ = self.drawButtons(win, 0, self.layout.detail_x, self.layout.body_top);
             const details = self.details orelse return;
             self.drawFiles(win, x, 3, width, details);
             return;
@@ -1933,18 +2143,7 @@ pub const App = struct {
 
         const title: []const u8 = if (commit.kind == .stash) "STASH" else "COMMIT";
         _ = put(win, x, 0, width, title, .{ .fg = self.theme.faint(), .bold = true });
-        if (self.switchTarget()) |target| {
-            const arena = self.frame_arena.allocator();
-            const name = fit(arena, win, target, width -| 24);
-            const label = std.fmt.allocPrint(arena, " Switch to {s} ", .{name}) catch return;
-            const button_x = win.width - 1 - win.gwidth(label);
-            _ = put(win, button_x, 0, win.width, label, .{
-                .fg = .{ .rgb = self.theme.bg },
-                .bg = self.theme.accent(),
-                .bold = true,
-            });
-            self.addHit(self.layout.detail_x + button_x, self.layout.detail_x + win.width, self.layout.body_top, .switch_branch);
-        }
+        _ = self.drawButtons(win, 0, self.layout.detail_x, self.layout.body_top);
         const col = put(win, x, 1, width, commit.short(), .{ .fg = self.theme.accent(), .bold = true });
         if (commit.hash.len > 7) {
             _ = put(win, col, 1, width -| 7, commit.hash[7..], .{ .fg = self.theme.faint() });
