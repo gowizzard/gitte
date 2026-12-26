@@ -1439,9 +1439,7 @@ pub const App = struct {
         const bg = self.theme.surface();
         bar.fill(.{ .style = .{ .bg = bg } });
 
-        var col: u16 = 1;
-        col = put(bar, col, 0, bar.width, "gitte", .{ .fg = self.theme.accent(), .bg = bg, .bold = true });
-        col = put(bar, col + 2, 0, bar.width, std.fs.path.basename(self.repo.root), .{ .bg = bg, .bold = true });
+        var col = put(bar, 1, 0, bar.width, std.fs.path.basename(self.repo.root), .{ .bg = bg, .bold = true });
 
         const current = self.currentWorktree() orelse return;
         const branch = current.branch orelse current.head[0..@min(current.head.len, 7)];
