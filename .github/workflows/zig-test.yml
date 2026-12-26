@@ -1,0 +1,24 @@
+name: Zig Test
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup zig
+        uses: mlugg/setup-zig@v2
+
+      - name: Zig Format Check
+        run: zig fmt --check src build.zig build.zig.zon
+
+      - name: Build
+        run: zig build
+
+      - name: Test
+        run: zig build test

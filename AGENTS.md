@@ -27,4 +27,5 @@ Git-Client für das Terminal mit Commit-Graph, Worktrees und Branches, gebaut f�
 - `docs/architecture.md`: lesen vor Änderungen an Modulen, Layout oder Speicherverwaltung
 - `docs/integrations/rex.md`: lesen vor Änderungen an Splits, Floating Panes, Maus oder Status
 - `docs/integrations/libvaxis.md`: lesen vor Änderungen an Eingabe, Zeichnen oder Ausgabe
+- `docs/operations.md`: lesen vor einem Release oder Änderungen an `.github/` und `scripts/package.sh`
 - `docs/decisions/`: Entscheidungen mit Begründung

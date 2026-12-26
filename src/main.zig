@@ -8,7 +8,7 @@ const cli = @import("cli.zig");
 
 pub const panic = vaxis.Panic;
 
-const version = "0.1.0";
+const version = @import("build_options").version;
 const show_label = "gitte show: ";
 
 const usage =

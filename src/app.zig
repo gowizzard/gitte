@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const vaxis = @import("vaxis");
@@ -293,7 +294,7 @@ pub const App = struct {
 
         var watcher: ?std.Io.Future(void) = null;
         var control_dir: []const u8 = "";
-        const process_id: u32 = @intCast(std.c.getpid());
+        const process_id: u32 = @intCast(if (builtin.os.tag == .linux) std.os.linux.getpid() else std.c.getpid());
         if (self.start == .browse) listen: {
             const arena = self.diff_arena.allocator();
             const git_dir = self.repo.gitDir(arena) catch break :listen;

@@ -27,7 +27,7 @@ pub const Diff = struct {
 };
 
 const hidden_prefixes = [_][]const u8{
-    "index ",    "--- ",          "+++ ",           "old mode ", "new mode ",
+    "index ",      "--- ",           "+++ ",         "old mode ",  "new mode ",
     "similarity ", "dissimilarity ", "rename from ", "copy from ", "copy to ",
 };
 

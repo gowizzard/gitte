@@ -293,8 +293,8 @@ pub const Repo = struct {
         var limit_buf: [16]u8 = undefined;
         const limit_arg = std.fmt.bufPrint(&limit_buf, "{d}", .{limit}) catch unreachable;
         const out = run(arena, self.io, self.root, &.{
-            "git",         "log", "--exclude=refs/stash", "--all",    "--date-order", "--decorate=full",
-            "-n",          limit_arg,        log_format,             "HEAD",
+            "git", "log",     "--exclude=refs/stash", "--all", "--date-order", "--decorate=full",
+            "-n",  limit_arg, log_format,             "HEAD",
         }) catch |err| switch (err) {
             error.GitFailed => return &.{},
             else => |e| return e,
@@ -349,7 +349,7 @@ pub const Repo = struct {
 
     pub fn branches(self: Repo, arena: Allocator) Error![]Branch {
         const out = try run(arena, self.io, self.root, &.{
-            "git",          "for-each-ref", "--sort=-committerdate",
+            "git",         "for-each-ref", "--sort=-committerdate",
             branch_format, "refs/heads",
         });
         return parseBranches(arena, out);
@@ -357,7 +357,7 @@ pub const Repo = struct {
 
     pub fn remoteBranches(self: Repo, arena: Allocator, local: []const Branch) Error![]Branch {
         const out = try run(arena, self.io, self.root, &.{
-            "git",                                                "for-each-ref", "--sort=-committerdate",
+            "git",                                        "for-each-ref", "--sort=-committerdate",
             "--format=%(refname:short)\x1f%(objectname)", "refs/remotes",
         });
         return parseRemoteBranches(arena, out, local);
@@ -417,7 +417,7 @@ pub const Repo = struct {
                 "git", "diff", "--no-color", "--no-ext-diff", "--patch", revision, "--",
             });
             return run(arena, self.io, self.root, &.{
-                "git",      "show",                       "--no-color", "--no-ext-diff", "--patch",
+                "git",       "show",                       "--no-color", "--no-ext-diff", "--patch",
                 "--format=", "--diff-merges=first-parent", revision,     "--",
             });
         }
@@ -446,7 +446,7 @@ pub const Repo = struct {
 
     pub fn details(self: Repo, arena: Allocator, hash: []const u8) Error!Details {
         const out = try run(arena, self.io, self.root, &.{
-            "git",        "show", "--numstat", "--diff-merges=first-parent", "--date=format:%Y-%m-%d %H:%M",
+            "git",       "show", "--numstat", "--diff-merges=first-parent", "--date=format:%Y-%m-%d %H:%M",
             show_format, hash,
         });
         return parseDetails(arena, out);

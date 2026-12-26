@@ -63,8 +63,8 @@ pub const Rex = struct {
     ) ![]const u8 {
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(arena, &.{
-            "rex",     "split", "--block", anchor,  "--split", "right",  "--ratio", "55",
-            "--cwd",   cwd,     "--label", label,   "--json",  "--",
+            "rex",   "split", "--block", anchor, "--split", "right", "--ratio", "55",
+            "--cwd", cwd,     "--label", label,  "--json",  "--",
         });
         try argv.appendSlice(arena, command);
         return runRex(arena, self.io, argv.items);

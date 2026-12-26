@@ -4,6 +4,9 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
+
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
 
     const mod = b.addModule("gitte", .{
@@ -21,6 +24,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "gitte", .module = mod },
                 .{ .name = "vaxis", .module = vaxis.module("vaxis") },
+                .{ .name = "build_options", .module = options.createModule() },
             },
         }),
     });
