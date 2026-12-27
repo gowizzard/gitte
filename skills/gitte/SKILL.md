@@ -7,15 +7,23 @@ description: Use the gitte CLI for everyday Git work in a repository - status, l
 
 `gitte` is a Git client for the terminal. Every action of its interface is also a command without an interface, with JSON output and plain error messages. Prefer it over raw `git` for the actions below. Check once with `gitte --version`; if it is missing, use `git`.
 
+## When to use it
+
+- You need to know the state of a repository: what changed, which branch, how far from the remote, whether a merge is stuck.
+- You commit, push, pull or fetch, switch or create a branch, merge, or set changes aside.
+- You finished a change and the person should look at it: `gitte show`.
+- You want to point the person at a commit in their open gitte: `gitte select`.
+
+Use `git` instead for history rewriting, tags, blame, cherry-picks, remotes and configuration, and whenever `gitte` is not installed.
+
 ## Rules
 
-- Pass `--json` to every command and read the result from stdout. A failed command prints `{"ok": false, "error": "..."}` and exits with status 1. The error says what to do next, so act on it instead of retrying.
+- Pass `--json` to every command except `gitte show` and read the result from stdout. A failed command prints `{"ok": false, "error": "..."}` and exits with status 1. The error says what to do next, so act on it instead of retrying.
 - Never start the interface (`gitte` without a command) yourself. It is for the person.
 - Use `-C PATH` to work in another repository instead of changing directory.
 - Paths are relative to the root of the repository, as `gitte status` prints them.
 - `gitte discard` cannot be undone and `gitte delete` removes a branch. Run them only when the person asked for it.
 - Run `gitte COMMAND --help` when you need the exact options. Do not guess flags.
-- For anything gitte does not offer (rebase, tags, blame, cherry-pick, remotes), use `git`.
 
 ## Read
 
