@@ -40,6 +40,8 @@ const usage =
     \\  stash          set changes aside or bring them back
     \\  discard        throw away the changes of files
     \\  abort          abort a merge that stopped at conflicts
+    \\  revert         undo a commit with a new commit
+    \\  worktree       open a branch in a second folder, or remove that folder
     \\
     \\Control an open gitte:
     \\  reload         load the data again

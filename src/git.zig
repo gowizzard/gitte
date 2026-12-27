@@ -87,6 +87,10 @@ pub const Merge = struct {
 pub const diverged = "both sides changed, this needs a merge";
 pub const invalid_name = "that is not a valid branch name";
 pub const no_stash = "that stash no longer exists";
+pub const no_commit = "that is not a commit in this repository";
+pub const merge_revert = "a merge cannot be undone here, undo its commits one by one";
+pub const nothing_to_undo = "this branch does not contain the changes of that commit, there is nothing to undo";
+pub const folder_exists = "that folder already exists";
 
 pub const Outcome = struct {
     ok: bool,
@@ -250,6 +254,49 @@ pub const Repo = struct {
     pub fn mergeBranch(self: Repo, arena: Allocator, branch: []const u8) Error!Outcome {
         if (branch.len == 0 or branch[0] == '-') return .{ .ok = false, .text = invalid_name };
         return self.act(arena, &.{ "git", "merge", "--no-edit", branch });
+    }
+
+    pub fn revert(self: Repo, arena: Allocator, revision: []const u8) Error!Outcome {
+        if (revision.len == 0 or revision[0] == '-') return .{ .ok = false, .text = no_commit };
+        const second = try std.fmt.allocPrint(arena, "{s}^2", .{revision});
+        const merged = try self.act(arena, &.{ "git", "rev-parse", "--verify", "--quiet", second });
+        if (merged.ok) return .{ .ok = false, .text = merge_revert };
+        const outcome = try self.act(arena, &.{ "git", "revert", "--no-edit", revision });
+        if (outcome.ok) return outcome;
+        _ = try self.act(arena, &.{ "git", "revert", "--abort" });
+        if (std.mem.eql(u8, outcome.text, "nothing to commit")) return .{ .ok = false, .text = nothing_to_undo };
+        return outcome;
+    }
+
+    pub fn addWorktree(self: Repo, arena: Allocator, branch: []const u8, path: []const u8, start: ?[]const u8) Error!Outcome {
+        if (branch.len == 0 or branch[0] == '-') return .{ .ok = false, .text = invalid_name };
+        if (path.len == 0 or path[0] == '-') return .{ .ok = false, .text = "that is not a folder name" };
+        const taken = if (std.Io.Dir.cwd().access(self.io, path, .{})) true else |_| false;
+        if (taken) return .{ .ok = false, .text = folder_exists };
+
+        const local = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{branch});
+        const remote = try std.fmt.allocPrint(arena, "refs/remotes/{s}", .{branch});
+        if ((try self.act(arena, &.{ "git", "show-ref", "--verify", "--quiet", local })).ok) {
+            return self.act(arena, &.{ "git", "worktree", "add", "--quiet", path, branch });
+        }
+        if ((try self.act(arena, &.{ "git", "show-ref", "--verify", "--quiet", remote })).ok) {
+            return self.act(arena, &.{ "git", "worktree", "add", "--quiet", "--track", "-b", localName(branch), path, branch });
+        }
+        if (start) |point| return self.act(arena, &.{ "git", "worktree", "add", "--quiet", "-b", branch, path, point });
+        return self.act(arena, &.{ "git", "worktree", "add", "--quiet", "-b", branch, path });
+    }
+
+    pub fn onlyOnRemote(self: Repo, arena: Allocator, branch: []const u8) Error!bool {
+        if (branch.len == 0 or branch[0] == '-') return false;
+        const local = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{branch});
+        const remote = try std.fmt.allocPrint(arena, "refs/remotes/{s}", .{branch});
+        if ((try self.act(arena, &.{ "git", "show-ref", "--verify", "--quiet", local })).ok) return false;
+        return (try self.act(arena, &.{ "git", "show-ref", "--verify", "--quiet", remote })).ok;
+    }
+
+    pub fn removeWorktree(self: Repo, arena: Allocator, path: []const u8) Error!Outcome {
+        if (path.len == 0 or path[0] == '-') return .{ .ok = false, .text = "that is not a worktree" };
+        return self.act(arena, &.{ "git", "worktree", "remove", path });
     }
 
     pub fn deleteBranch(self: Repo, arena: Allocator, branch: []const u8) Error!Outcome {
@@ -478,7 +525,44 @@ pub fn withStashes(arena: Allocator, commits: []const Commit, stashes: []const C
     return out.toOwnedSlice(arena);
 }
 
+pub fn localName(branch: []const u8) []const u8 {
+    const slash = std.mem.findScalar(u8, branch, '/') orelse return branch;
+    return branch[slash + 1 ..];
+}
+
+pub fn worktreePath(arena: Allocator, root: []const u8, branch: []const u8) Allocator.Error![]const u8 {
+    const slug = try arena.dupe(u8, branch);
+    for (slug) |*byte| {
+        if (byte.* == '/' or byte.* == ' ') byte.* = '-';
+    }
+    const parent = std.fs.path.dirname(root) orelse ".";
+    return std.fmt.allocPrint(arena, "{s}{c}{s}-{s}", .{ parent, std.fs.path.sep, std.fs.path.basename(root), slug });
+}
+
+pub fn matches(commit: Commit, query: []const u8) bool {
+    const text = std.mem.trim(u8, query, " ");
+    if (text.len == 0) return true;
+    if (commit.kind == .changes) return false;
+    if (std.ascii.findIgnoreCase(commit.subject, text) != null) return true;
+    if (std.ascii.findIgnoreCase(commit.author, text) != null) return true;
+    if (std.ascii.startsWithIgnoreCase(commit.hash, text)) return true;
+    for (commit.refs) |ref| {
+        if (std.ascii.findIgnoreCase(ref.name, text) != null) return true;
+    }
+    return false;
+}
+
 pub fn explain(output: []const u8) []const u8 {
+    if (std.mem.find(u8, output, "could not revert") != null) {
+        return "later commits changed the same lines, this commit cannot be undone on its own";
+    }
+    if (std.mem.find(u8, output, "contains modified or untracked files") != null) {
+        return "that worktree has uncommitted changes, commit or discard them first";
+    }
+    if (std.mem.find(u8, output, "is a main working tree") != null) {
+        return "the main folder of the repository cannot be removed";
+    }
+    if (std.mem.find(u8, output, "is not a working tree") != null) return "there is no worktree at that folder";
     if (std.mem.find(u8, output, "without `workflow` scope") != null) {
         return "the login for git may not change workflows, it lacks the workflow scope";
     }
@@ -923,5 +1007,43 @@ test "explain names a push that the token may not make" {
     try testing.expectEqualStrings(
         "the login for git may not change workflows, it lacks the workflow scope",
         explain(" ! [remote rejected] main -> main (refusing to allow a Personal Access Token to create or update workflow `.github/workflows/release.yml` without `workflow` scope)\nerror: failed to push some refs\n"),
+    );
+}
+
+test "matches finds text in subject, author, hash and branch names" {
+    const refs = [_]Ref{.{ .kind = .local, .name = "fix/tax-rounding" }};
+    const commit: Commit = .{
+        .hash = "a1b2c3d4e5",
+        .parents = &.{},
+        .author = "Ada Example",
+        .age = "2 days",
+        .refs = &refs,
+        .subject = "fix: round totals to cents",
+    };
+    try std.testing.expect(matches(commit, "TOTALS"));
+    try std.testing.expect(matches(commit, "ada"));
+    try std.testing.expect(matches(commit, "A1B2"));
+    try std.testing.expect(matches(commit, "tax-round"));
+    try std.testing.expect(matches(commit, "  "));
+    try std.testing.expect(!matches(commit, "b2c3"));
+    try std.testing.expect(!matches(commit, "wishlist"));
+}
+
+test "worktreePath puts the folder next to the repository" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const path = try worktreePath(arena_state.allocator(), "/work/shop", "feature/gift wrap");
+    try std.testing.expectEqualStrings("/work/shop-feature-gift-wrap", path);
+    try std.testing.expectEqualStrings("feature/search", localName("origin/feature/search"));
+}
+
+test "explain names a commit that cannot be reverted and a worktree with changes" {
+    try std.testing.expectEqualStrings(
+        "later commits changed the same lines, this commit cannot be undone on its own",
+        explain("error: could not revert 1a2b3c4... feat: add cart\nhint: After resolving the conflicts\n"),
+    );
+    try std.testing.expectEqualStrings(
+        "that worktree has uncommitted changes, commit or discard them first",
+        explain("fatal: '/tmp/shop-search' contains modified or untracked files, use --force to delete it\n"),
     );
 }

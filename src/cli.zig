@@ -5,7 +5,7 @@ const gitte = @import("gitte");
 const git = gitte.git;
 const control = @import("control.zig");
 
-pub const Command = enum { status, log, branches, diff, commit, push, pull, @"switch", merge, delete, discard, abort, stash, fetch, reload, select };
+pub const Command = enum { status, log, branches, diff, commit, push, pull, @"switch", merge, delete, discard, abort, stash, fetch, reload, select, revert, worktree };
 
 const Options = struct {
     path: []const u8 = ".",
@@ -18,7 +18,10 @@ const Options = struct {
     create: bool = false,
     merge: bool = false,
     amend: bool = false,
+    search: ?[]const u8 = null,
 };
+
+const search_depth = 3000;
 
 const global_options =
     \\  -C PATH        use the repository at PATH
@@ -52,12 +55,16 @@ fn help(command: Command) []const u8 {
         \\Examples:
         \\  gitte log
         \\  gitte log -n 50 --json
+        \\  gitte log --search "tax" --json
         \\
         \\Usage:
         \\  gitte log [options]
         \\
         \\Options:
-        \\  -n, --limit N  print at most N commits (default 20)
+        \\  -n, --limit N      print at most N commits (default 20)
+        \\      --search TEXT  only commits with TEXT in the message, the author or a
+        \\                     branch name, or whose id starts with TEXT; searches
+        \\                     the newest 3000 commits and ignores case
         \\
         ++ global_options,
         .branches =>
@@ -241,6 +248,41 @@ fn help(command: Command) []const u8 {
         \\  -m, --message NAME  name the stash
         \\
         ++ global_options,
+        .revert =>
+        \\Undo one commit with a new commit that takes its changes back. Nothing
+        \\is removed from the history, so this is safe for pushed commits. If
+        \\later commits changed the same lines, nothing happens and the command
+        \\fails. A merge commit cannot be undone this way.
+        \\
+        \\Examples:
+        \\  gitte revert 1a2b3c4
+        \\  gitte revert HEAD --json
+        \\
+        \\Usage:
+        \\  gitte revert REVISION [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .worktree =>
+        \\Open a branch in a second folder, or remove such a folder. Without PATH
+        \\the folder is created next to the repository and named after it and
+        \\the branch. A branch that does not exist yet is created from the current
+        \\commit. remove takes the folder or its branch, keeps the branch, and
+        \\refuses while the folder has uncommitted changes.
+        \\
+        \\Examples:
+        \\  gitte worktree add feature/search
+        \\  gitte worktree add fix/login ../shop-login --json
+        \\  gitte worktree remove feature/search
+        \\
+        \\Usage:
+        \\  gitte worktree add BRANCH [PATH] [options]
+        \\  gitte worktree remove PATH|BRANCH [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
         .fetch =>
         \\Ask every remote for new commits and branches. Nothing in your branches
         \\or files changes; status and branches show the new distance afterwards.
@@ -366,6 +408,8 @@ pub fn run(init: std.process.Init, command: Command, args: []const [:0]const u8)
         .abort => try abort(context),
         .reload => try reload(context),
         .select => try select(context),
+        .revert => try revert(context),
+        .worktree => try worktreeCommand(context),
     }
 }
 
@@ -391,13 +435,15 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
             const text = value(arena, io, options.json, args, &index);
             options.limit = std.fmt.parseInt(u32, text, 10) catch
                 failWith(arena, io, options.json, "--limit needs a number");
+        } else if (command == .log and std.mem.eql(u8, arg, "--search")) {
+            options.search = value(arena, io, options.json, args, &index);
         } else if (command == .pull and std.mem.eql(u8, arg, "--merge")) {
             options.merge = true;
         } else if (command == .@"switch" and (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--create"))) {
             options.create = true;
         } else if (takesNames(command) and arg.len > 0 and arg[0] != '-') {
             paths.append(arena, arg) catch failWith(arena, io, options.json, "out of memory");
-        } else if ((command == .diff or command == .select) and options.revision == null and arg.len > 0 and arg[0] != '-') {
+        } else if ((command == .diff or command == .select or command == .revert) and options.revision == null and arg.len > 0 and arg[0] != '-') {
             options.revision = arg;
         } else {
             const text = std.fmt.allocPrint(arena, "unexpected argument {s}, see gitte {s} --help", .{
@@ -412,7 +458,7 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
 
 fn takesNames(command: Command) bool {
     return switch (command) {
-        .commit, .discard, .@"switch", .merge, .delete, .stash => true,
+        .commit, .discard, .@"switch", .merge, .delete, .stash, .worktree => true,
         else => false,
     };
 }
@@ -471,7 +517,7 @@ fn appendFile(arena: Allocator, text: *std.ArrayList(u8), added: ?u32, deleted: 
 
 fn log(context: Context) !void {
     const arena = context.arena;
-    const commits = try context.repo.log(arena, context.options.limit);
+    const commits = if (context.options.search) |query| try search(context, query) else try context.repo.log(arena, context.options.limit);
 
     var text: std.ArrayList(u8) = .empty;
     for (commits) |entry| {
@@ -484,6 +530,62 @@ fn log(context: Context) !void {
         try text.append(arena, '\n');
     }
     try context.emit(.{ .commits = commits }, text.items);
+}
+
+fn search(context: Context, query: []const u8) ![]git.Commit {
+    const arena = context.arena;
+    var found: std.ArrayList(git.Commit) = .empty;
+    for (try context.repo.log(arena, search_depth)) |entry| {
+        if (found.items.len >= context.options.limit) break;
+        if (git.matches(entry, query)) try found.append(arena, entry);
+    }
+    return found.items;
+}
+
+fn revert(context: Context) !void {
+    const arena = context.arena;
+    const revision = context.options.revision orelse context.fail("revert needs a commit, see gitte log", .{});
+    const hash = try context.repo.resolve(arena, revision) orelse context.fail("{s} is not a commit in this repository", .{revision});
+    const outcome = try context.repo.revert(arena, hash);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const current = try context.current();
+    const text = try std.fmt.allocPrint(arena, "undid {s} with the new commit {s}\n", .{
+        hash[0..@min(hash.len, 7)],
+        current.head[0..@min(current.head.len, 7)],
+    });
+    try context.emit(.{ .ok = true, .reverted = hash, .head = current.head }, text);
+}
+
+fn worktreeCommand(context: Context) !void {
+    const arena = context.arena;
+    const words = context.options.paths;
+    if (words.len < 2 or words.len > 3) context.fail("see gitte worktree --help", .{});
+    if (std.mem.eql(u8, words[0], "add")) {
+        const branch = words[1];
+        const remote_only = try context.repo.onlyOnRemote(arena, branch);
+        const target = if (words.len == 3)
+            words[2]
+        else
+            try git.worktreePath(arena, context.repo.root, if (remote_only) git.localName(branch) else branch);
+        const outcome = try context.repo.addWorktree(arena, branch, target, null);
+        _ = context.tell(.reload);
+        if (!outcome.ok) context.fail("{s}", .{outcome.text});
+        const text = try std.fmt.allocPrint(arena, "opened {s} in {s}\n", .{ branch, target });
+        return context.emit(.{ .ok = true, .branch = branch, .path = target }, text);
+    }
+    if (!std.mem.eql(u8, words[0], "remove") or words.len != 2) context.fail("see gitte worktree --help", .{});
+    var target: []const u8 = words[1];
+    for (try context.repo.worktrees(arena)) |entry| {
+        const branch = entry.branch orelse continue;
+        if (std.mem.eql(u8, branch, words[1])) target = entry.path;
+    }
+    if (std.mem.eql(u8, target, context.repo.root)) context.fail("you are in this folder, it cannot be removed", .{});
+    const outcome = try context.repo.removeWorktree(arena, target);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const text = try std.fmt.allocPrint(arena, "removed the worktree {s}\n", .{target});
+    try context.emit(.{ .ok = true, .removed = target }, text);
 }
 
 fn branches(context: Context) !void {

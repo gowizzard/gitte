@@ -60,6 +60,12 @@ const Action = enum {
     cancel,
     push,
     pull,
+    more,
+    search,
+    clear_search,
+    copy,
+    revert,
+    add_worktree,
 };
 
 pub const Start = union(enum) {
@@ -81,11 +87,11 @@ const Input = struct {
 
     fresh: bool = false,
 
-    const Kind = enum { commit, branch, discard, merge, abort, amend, stash, merge_branch, delete_branch, drop_stash };
+    const Kind = enum { commit, branch, discard, merge, abort, amend, stash, merge_branch, delete_branch, drop_stash, search, revert, worktree, remove_worktree };
 
     fn asks(self: *const Input) bool {
         return switch (self.kind) {
-            .commit, .branch, .amend, .stash => true,
+            .commit, .branch, .amend, .stash, .search, .worktree => true,
             else => false,
         };
     }
@@ -110,12 +116,16 @@ const Input = struct {
             .amend => "save",
             .stash => "stash",
             .delete_branch, .drop_stash => "delete",
+            .search => "show",
+            .revert => "undo",
+            .worktree => "create",
+            .remove_worktree => "remove",
         };
     }
 
     fn destructive(self: *const Input) bool {
         return switch (self.kind) {
-            .discard, .abort, .delete_branch, .drop_stash => true,
+            .discard, .abort, .delete_branch, .drop_stash, .remove_worktree => true,
             else => false,
         };
     }
@@ -142,6 +152,7 @@ const Hint = struct {
     key: ?[]const u8 = null,
     label: []const u8,
     action: ?Action = null,
+    danger: bool = false,
 };
 
 const Hit = struct {
@@ -180,6 +191,7 @@ const Layout = struct {
     check_x: u16 = 0,
     check_end: u16 = 0,
     compact: bool = false,
+    menu_top: u16 = 0,
 };
 
 pub const App = struct {
@@ -191,6 +203,7 @@ pub const App = struct {
     frame_arena: std.heap.ArenaAllocator,
     details_arena: std.heap.ArenaAllocator,
     diff_arena: std.heap.ArenaAllocator,
+    filter_arena: std.heap.ArenaAllocator,
     diff_view: ?DiffView = null,
     start: Start = .browse,
 
@@ -199,6 +212,11 @@ pub const App = struct {
     root_len: usize = 0,
     commits: []const git.Commit = &.{},
     lanes: graph.Graph = .{ .rows = &.{}, .width = 0 },
+    all_commits: []const git.Commit = &.{},
+    all_lanes: graph.Graph = .{ .rows = &.{}, .width = 0 },
+    filter_buf: [120]u8 = undefined,
+    filter_len: usize = 0,
+    menu: ?usize = null,
     worktrees: []const git.Worktree = &.{},
     branches: []const git.Branch = &.{},
     remotes: []const git.Branch = &.{},
@@ -221,7 +239,7 @@ pub const App = struct {
 
     theme: Theme = .{},
     layout: Layout = .{},
-    hits: [24]Hit = @splat(.{}),
+    hits: [40]Hit = @splat(.{}),
     hit_count: usize = 0,
     rex: Rex,
     quit: bool = false,
@@ -245,6 +263,7 @@ pub const App = struct {
             .frame_arena = .init(gpa),
             .details_arena = .init(gpa),
             .diff_arena = .init(gpa),
+            .filter_arena = .init(gpa),
             .start = start,
             .repo = undefined,
             .rex = .init(io, env),
@@ -267,6 +286,7 @@ pub const App = struct {
         self.frame_arena.deinit();
         self.details_arena.deinit();
         self.diff_arena.deinit();
+        self.filter_arena.deinit();
     }
 
     pub fn run(self: *App) !void {
@@ -403,6 +423,8 @@ pub const App = struct {
 
         self.commits = &.{};
         self.lanes = .{ .rows = &.{}, .width = 0 };
+        self.all_commits = &.{};
+        self.all_lanes = .{ .rows = &.{}, .width = 0 };
         self.worktrees = &.{};
         self.branches = &.{};
         self.remotes = &.{};
@@ -427,12 +449,62 @@ pub const App = struct {
             node.* = .{ .hash = commit.hash, .parents = commit.parents };
         }
         self.lanes = try graph.layout(arena, nodes);
+        self.all_commits = self.commits;
+        self.all_lanes = self.lanes;
+        try self.applyFilter();
 
         self.selected = 0;
         if (keep) |hash| {
             if (self.findCommit(hash)) |index| self.selected = index;
         }
         self.side_selected = @min(self.side_selected, self.sideCount() -| 1);
+    }
+
+    fn filter(self: *const App) []const u8 {
+        return std.mem.trim(u8, self.filter_buf[0..self.filter_len], " ");
+    }
+
+    fn setFilter(self: *App, text: []const u8) !void {
+        var keep_buf: [64]u8 = undefined;
+        var keep: ?[]const u8 = null;
+        if (self.selected < self.commits.len) {
+            const hash = self.commits[self.selected].hash;
+            if (hash.len > 0 and hash.len <= keep_buf.len) {
+                @memcpy(keep_buf[0..hash.len], hash);
+                keep = keep_buf[0..hash.len];
+            }
+        }
+        self.filter_len = @min(text.len, self.filter_buf.len);
+        @memcpy(self.filter_buf[0..self.filter_len], text[0..self.filter_len]);
+        try self.applyFilter();
+        self.selected = 0;
+        self.top = 0;
+        if (keep) |hash| {
+            if (self.findCommit(hash)) |index| self.selected = index;
+        }
+    }
+
+    fn applyFilter(self: *App) !void {
+        _ = self.filter_arena.reset(.retain_capacity);
+        self.details = null;
+        self.details_index = null;
+        const query = self.filter();
+        if (query.len == 0) {
+            self.commits = self.all_commits;
+            self.lanes = self.all_lanes;
+            return;
+        }
+        const arena = self.filter_arena.allocator();
+        var found: std.ArrayList(git.Commit) = .empty;
+        for (self.all_commits) |commit| {
+            if (git.matches(commit, query)) try found.append(arena, commit);
+        }
+        const nodes = try arena.alloc(graph.Node, found.items.len);
+        for (found.items, nodes) |commit, *node| {
+            node.* = .{ .hash = commit.hash, .parents = &.{} };
+        }
+        self.commits = found.items;
+        self.lanes = try graph.layout(arena, nodes);
     }
 
     fn withChanges(self: *const App, arena: Allocator, history: []const git.Commit) ![]const git.Commit {
@@ -520,7 +592,79 @@ pub const App = struct {
     }
 
     fn onChanges(self: *const App) bool {
-        return self.commits.len > 0 and self.commits[self.selected].kind == .changes;
+        return self.selected < self.commits.len and self.commits[self.selected].kind == .changes;
+    }
+
+    fn selectedCommit(self: *const App) ?git.Commit {
+        if (self.focus == .sidebar or self.selected >= self.commits.len) return null;
+        return self.commits[self.selected];
+    }
+
+    fn menuItems(self: *App) []const Hint {
+        const arena = self.frame_arena.allocator();
+        var list: std.ArrayList(Hint) = .empty;
+        if (self.focus == .sidebar) {
+            if (self.sideCount() > 0) switch (self.sideItem(self.side_selected)) {
+                .worktree => |index| {
+                    list.append(arena, .{ .key = "y", .label = "copy the folder path", .action = .copy }) catch return &.{};
+                    if (!std.mem.eql(u8, self.worktrees[index].path, self.repo.root)) {
+                        list.append(arena, .{ .key = "x", .label = "remove this worktree", .action = .discard, .danger = true }) catch return &.{};
+                    }
+                },
+                .branch, .remote => list.appendSlice(arena, &.{
+                    .{ .key = "y", .label = "copy the branch name", .action = .copy },
+                    .{ .key = "w", .label = "open in a new worktree", .action = .add_worktree },
+                }) catch return &.{},
+            };
+            list.append(arena, .{ .key = "n", .label = "new branch", .action = .new_branch }) catch return &.{};
+        } else if (self.focus == .files) {
+            list.append(arena, .{ .key = "y", .label = "copy the file path", .action = .copy }) catch return &.{};
+        } else {
+            list.append(arena, if (self.filter().len > 0)
+                .{ .key = "esc", .label = "show all commits again", .action = .clear_search }
+            else
+                .{ .key = "/", .label = "search commits", .action = .search }) catch return &.{};
+            if (self.selectedCommit()) |commit| switch (commit.kind) {
+                .commit => list.appendSlice(arena, &.{
+                    .{ .key = "y", .label = "copy the commit id", .action = .copy },
+                    .{ .key = "v", .label = "undo this commit", .action = .revert },
+                    .{ .key = "n", .label = "new branch from here", .action = .new_branch },
+                    .{ .key = "w", .label = "new worktree from here", .action = .add_worktree },
+                }) catch return &.{},
+                .stash => list.append(arena, .{ .key = "y", .label = "copy the commit id", .action = .copy }) catch return &.{},
+                .changes => list.append(arena, .{ .key = "n", .label = "new branch", .action = .new_branch }) catch return &.{},
+            };
+        }
+        list.append(arena, .{ .key = "r", .label = "fetch from the remote", .action = .reload }) catch return &.{};
+        if (self.layout.compact) list.append(arena, .{ .key = "q", .label = "quit", .action = .quit }) catch return &.{};
+        return list.items;
+    }
+
+    fn copySelection(self: *App) void {
+        var text: []const u8 = "";
+        var shown: []const u8 = "";
+        if (self.focus == .sidebar) {
+            if (self.sideCount() == 0) return;
+            text = switch (self.sideItem(self.side_selected)) {
+                .worktree => |index| self.worktrees[index].path,
+                .branch => |index| self.branches[index].name,
+                .remote => |index| self.remotes[index].name,
+            };
+            shown = text;
+        } else if (self.focus == .files) {
+            const details = self.details orelse return;
+            if (self.file_selected >= details.files.len) return;
+            text = details.files[self.file_selected].path;
+            shown = text;
+        } else {
+            const commit = self.selectedCommit() orelse return;
+            if (commit.kind == .changes) return self.setMessage("select a commit first", .{});
+            text = commit.hash;
+            shown = commit.short();
+        }
+        self.vx.copyToSystemClipboard(self.tty.writer(), .{ .text = text }, null) catch
+            return self.setMessage("the terminal did not take the copy", .{});
+        self.setMessage("copied {s}", .{shown});
     }
 
     fn isSkipped(self: *const App, path: []const u8) bool {
@@ -693,7 +837,7 @@ pub const App = struct {
     }
 
     fn hasChanges(self: *const App) bool {
-        return self.commits.len > 0 and self.commits[0].kind == .changes;
+        return self.all_commits.len > 0 and self.all_commits[0].kind == .changes;
     }
 
     fn canPush(self: *const App) bool {
@@ -738,16 +882,52 @@ pub const App = struct {
         if (key.matches(Key.escape, .{}) or key.matches('c', .{ .ctrl = true })) return self.perform(.cancel);
         if (key.matches(Key.enter, .{})) return self.perform(.submit);
         if (!input.asks()) return;
-        if (key.matches(Key.backspace, .{})) return input.deleteLast();
-        if (key.mods.ctrl or key.mods.alt or key.mods.super) return;
-        const text = key.text orelse return;
-        if (input.kind == .branch and std.mem.eql(u8, text, " ")) return input.append("-");
-        input.append(text);
+        if (key.matches(Key.backspace, .{})) {
+            input.deleteLast();
+        } else {
+            if (key.mods.ctrl or key.mods.alt or key.mods.super) return;
+            const text = key.text orelse return;
+            const dashed = (input.kind == .branch or input.kind == .worktree) and std.mem.eql(u8, text, " ");
+            input.append(if (dashed) "-" else text);
+        }
+        if (input.kind == .search) {
+            var query_buf: [240]u8 = undefined;
+            const query = input.text();
+            @memcpy(query_buf[0..query.len], query);
+            try self.setFilter(query_buf[0..query.len]);
+        }
+    }
+
+    fn handleMenu(self: *App, key: Key, selected: usize) !void {
+        const items = self.menuItems();
+        if (items.len == 0 or key.matches(Key.escape, .{}) or key.matches('.', .{}) or key.matches('q', .{})) {
+            self.menu = null;
+        } else if (key.matches('c', .{ .ctrl = true })) {
+            try self.perform(.quit);
+        } else if (key.matches('j', .{}) or key.matches(Key.down, .{})) {
+            self.menu = @min(selected + 1, items.len - 1);
+        } else if (key.matches('k', .{}) or key.matches(Key.up, .{})) {
+            self.menu = selected -| 1;
+        } else if (key.matches(Key.enter, .{})) {
+            const action = items[@min(selected, items.len - 1)].action orelse return;
+            self.menu = null;
+            try self.perform(action);
+        } else {
+            const text = key.text orelse return;
+            for (items) |item| {
+                const item_key = item.key orelse continue;
+                if (!std.mem.eql(u8, item_key, text)) continue;
+                const action = item.action orelse return;
+                self.menu = null;
+                return self.perform(action);
+            }
+        }
     }
 
     fn handleKey(self: *App, key: Key) !void {
         self.message_len = 0;
         if (self.input != null) return self.handleInput(key);
+        if (self.menu) |selected| return self.handleMenu(key, selected);
         if (self.diff_view) |*view| {
             if (key.matches('c', .{ .ctrl = true })) return self.perform(.quit);
             if (key.matches('q', .{}) or key.matches(Key.escape, .{})) return self.perform(.close_diff);
@@ -757,7 +937,18 @@ pub const App = struct {
         if (key.matches('q', .{}) or key.matches('c', .{ .ctrl = true })) {
             try self.perform(.quit);
         } else if (key.matches(Key.escape, .{})) {
+            if (self.focus == .graph and self.filter().len > 0) return self.perform(.clear_search);
             self.focus = .graph;
+        } else if (key.matches('.', .{})) {
+            try self.perform(.more);
+        } else if (key.matches('/', .{})) {
+            try self.perform(.search);
+        } else if (key.matches('y', .{})) {
+            try self.perform(.copy);
+        } else if (key.matches('v', .{})) {
+            try self.perform(.revert);
+        } else if (key.matches('w', .{})) {
+            try self.perform(.add_worktree);
         } else if (key.matches('j', .{}) or key.matches(Key.down, .{})) {
             self.move(1);
         } else if (key.matches('k', .{}) or key.matches(Key.up, .{})) {
@@ -808,6 +999,37 @@ pub const App = struct {
     fn perform(self: *App, action: Action) !void {
         switch (action) {
             .quit => self.quit = true,
+            .more => self.menu = if (self.menu == null) 0 else null,
+            .search => {
+                self.focus = .graph;
+                var input: Input = .{ .kind = .search };
+                input.append(self.filter_buf[0..self.filter_len]);
+                self.input = input;
+            },
+            .clear_search => try self.setFilter(""),
+            .copy => self.copySelection(),
+            .revert => {
+                const commit = self.selectedCommit() orelse return;
+                if (commit.kind != .commit) return self.setMessage("select a commit first", .{});
+                if (self.merge.active) return self.setMessage("finish or abort the merge first", .{});
+                var input: Input = .{ .kind = .revert };
+                input.setSubject(commit.hash);
+                input.append(commit.subject[0..@min(commit.subject.len, input.buf.len)]);
+                self.input = input;
+            },
+            .add_worktree => {
+                var input: Input = .{ .kind = .worktree };
+                if (self.focus == .sidebar) {
+                    if (self.sideCount() > 0) switch (self.sideItem(self.side_selected)) {
+                        .worktree => {},
+                        .branch => |index| input.append(self.branches[index].name),
+                        .remote => |index| input.append(self.remotes[index].name),
+                    };
+                } else if (self.selectedCommit()) |commit| {
+                    if (commit.kind == .commit) input.setSubject(commit.hash);
+                }
+                self.input = input;
+            },
             .toggle_focus => self.focus = if (self.focus == .graph) .sidebar else .graph,
             .focus_files => if (self.filesAvailable()) {
                 self.focus = .files;
@@ -835,6 +1057,18 @@ pub const App = struct {
                 self.input = input;
             },
             .discard => {
+                if (self.focus == .sidebar and self.sideCount() > 0) switch (self.sideItem(self.side_selected)) {
+                    .worktree => |index| {
+                        const wt = self.worktrees[index];
+                        if (std.mem.eql(u8, wt.path, self.repo.root)) return self.setMessage("you are in this folder, it cannot be removed", .{});
+                        var input: Input = .{ .kind = .remove_worktree };
+                        input.setSubject(wt.path);
+                        input.append(wt.branch orelse "");
+                        self.input = input;
+                        return;
+                    },
+                    else => {},
+                };
                 if (self.focus != .files) {
                     if (self.focus == .graph and self.commits.len > 0 and self.commits[self.selected].kind == .stash) {
                         var input: Input = .{ .kind = .drop_stash };
@@ -914,7 +1148,11 @@ pub const App = struct {
                 }
                 self.input = .{};
             },
-            .cancel => self.input = null,
+            .cancel => {
+                const searching = if (self.input) |input| input.kind == .search else false;
+                self.input = null;
+                if (searching) try self.setFilter("");
+            },
             .submit => {
                 const input = self.input orelse return;
                 const text = std.mem.trim(u8, input.text(), " ");
@@ -989,6 +1227,44 @@ pub const App = struct {
                         self.input = null;
                         self.busy("deleting…");
                         return self.finish(try self.repo.stashDrop(self.frame_arena.allocator(), input.subject()), "stash deleted");
+                    },
+                    .search => {
+                        self.input = null;
+                        if (self.filter().len > 0 and self.commits.len == 0) {
+                            try self.setFilter("");
+                            self.setMessage("no commit matches that", .{});
+                        }
+                        return;
+                    },
+                    .revert => {
+                        self.input = null;
+                        self.busy("undoing…");
+                        try self.finish(try self.repo.revert(self.frame_arena.allocator(), input.subject()), "undone with a new commit");
+                        const head: []const u8 = if (self.currentWorktree()) |wt| wt.head else "";
+                        if (self.findCommit(head)) |index| self.selected = index;
+                        return;
+                    },
+                    .worktree => {
+                        if (text.len == 0) return self.setMessage("type a branch name first", .{});
+                        self.busy("creating…");
+                        const arena = self.frame_arena.allocator();
+                        const known = self.isRemoteOnly(text);
+                        const path = try git.worktreePath(arena, self.repo.root, if (known) git.localName(text) else text);
+                        var name_buf: [256]u8 = undefined;
+                        const name = std.fs.path.basename(path);
+                        const name_len = @min(name.len, name_buf.len);
+                        @memcpy(name_buf[0..name_len], name[0..name_len]);
+                        const start: ?[]const u8 = if (input.subject_len > 0) input.subject() else null;
+                        const outcome = try self.repo.addWorktree(arena, text, path, start);
+                        if (outcome.ok) self.input = null;
+                        try self.finish(outcome, "created");
+                        if (outcome.ok) self.setMessage("created the folder {s}", .{name_buf[0..name_len]});
+                        return;
+                    },
+                    .remove_worktree => {
+                        self.input = null;
+                        self.busy("removing…");
+                        return self.finish(try self.repo.removeWorktree(self.frame_arena.allocator(), input.subject()), "worktree removed");
                     },
                 }
                 if (text.len == 0) return self.setMessage("type a message first", .{});
@@ -1161,6 +1437,14 @@ pub const App = struct {
             if (self.hitAt(col, row)) |action| return self.perform(action);
             return;
         }
+        if (self.menu != null) {
+            if (mouse.button != .left or mouse.type != .press) return;
+            self.menu = null;
+            if (row >= self.layout.menu_top) {
+                if (self.hitAt(col, row)) |action| return self.perform(action);
+            }
+            return;
+        }
         if (self.diff_view) |*view| {
             switch (mouse.button) {
                 .wheel_up => view.scroll(-wheel_step),
@@ -1257,6 +1541,61 @@ pub const App = struct {
         if (self.focus == .files and !self.filesAvailable()) self.focus = .graph;
         self.drawFooter(win);
         self.drawInput(win);
+        self.drawMenu(win);
+    }
+
+    fn drawMenu(self: *App, win: Window) void {
+        const selected = self.menu orelse return;
+        const items = self.menuItems();
+        if (items.len == 0 or self.input != null) {
+            self.menu = null;
+            return;
+        }
+        const count: u16 = @intCast(items.len);
+        const step: u16 = if (self.layout.compact and win.height >= count * 2 + 8) 2 else 1;
+        const height: u16 = @min(win.height, count * step + 2);
+        const y = win.height - height;
+        const sheet = win.child(.{ .y_off = y, .width = win.width, .height = height });
+        const bg = self.theme.surface();
+        sheet.fill(.{ .style = .{ .bg = bg } });
+        self.layout.menu_top = y;
+        self.hit_count = 0;
+
+        var col: u16 = 0;
+        while (col < win.width) : (col += 1) {
+            sheet.writeCell(col, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = .{ .fg = self.theme.accent(), .bg = bg } });
+        }
+        _ = put(sheet, 2, 0, win.width -| 4, " More ", .{ .fg = self.theme.accent(), .bg = bg, .bold = true });
+        const close = " esc close ";
+        if (!self.layout.compact and win.width > 30) {
+            _ = put(sheet, win.width - 2 - sheet.gwidth(close), 0, win.width, close, .{ .fg = self.theme.faint(), .bg = bg });
+        }
+
+        for (items, 0..) |item, position| {
+            const index: u16 = @intCast(position);
+            const row = 1 + index * step;
+            if (row + step > height) break;
+            const active = position == @min(selected, items.len - 1);
+            const row_bg: Color = if (active) self.theme.selection(true) else bg;
+            if (active) sheet.child(.{ .y_off = row, .width = win.width, .height = step }).fill(.{ .style = .{ .bg = row_bg } });
+            const text_row = row + (step - 1) / 2;
+            const key_text: []const u8 = if (self.layout.compact) "" else item.key orelse "";
+            const label_x: u16 = if (self.layout.compact) 3 else 8;
+            const room = win.width -| (label_x + 2);
+            if (key_text.len > 0) _ = put(sheet, 3, text_row, label_x - 1, key_text, .{
+                .fg = self.theme.accent(),
+                .bg = row_bg,
+                .bold = true,
+            });
+            _ = put(sheet, label_x, text_row, room, fit(self.frame_arena.allocator(), sheet, item.label, room), .{
+                .fg = if (item.danger) self.theme.negative() else .default,
+                .bg = row_bg,
+            });
+            const action = item.action orelse continue;
+            if (self.hit_count >= self.hits.len) continue;
+            self.hits[self.hit_count] = .{ .start = 0, .end = win.width, .row = y + row, .last_row = y + row + step - 1, .action = action };
+            self.hit_count += 1;
+        }
     }
 
     fn drawInput(self: *App, win: Window) void {
@@ -1275,7 +1614,12 @@ pub const App = struct {
         const left_out: u32 = if (self.merge.active) 0 else @intCast(@min(self.skipped.items.len, count));
 
         const body: []const u8 = switch (input.kind) {
-            .commit, .branch, .amend, .stash => input.text(),
+            .commit, .branch, .amend, .stash, .search, .worktree => input.text(),
+            .revert => std.fmt.allocPrint(arena, "A new commit takes back \"{s}\". Nothing is deleted from the history.", .{input.text()}) catch return,
+            .remove_worktree => if (input.len > 0)
+                std.fmt.allocPrint(arena, "The folder {s} is removed from disk. The branch {s} stays.", .{ std.fs.path.basename(input.subject()), input.text() }) catch return
+            else
+                std.fmt.allocPrint(arena, "The folder {s} is removed from disk.", .{std.fs.path.basename(input.subject())}) catch return,
             .discard => if (input.fresh)
                 std.fmt.allocPrint(arena, "{s} is new and will be deleted. This cannot be undone.", .{input.subject()}) catch return
             else
@@ -1329,6 +1673,13 @@ pub const App = struct {
             else
                 std.fmt.allocPrint(arena, " adds {d} of {d} changes ", .{ count - left_out, count }) catch return,
             .stash => std.fmt.allocPrint(arena, " {d} changes ", .{count}) catch return,
+            .search => if (self.filter().len == 0)
+                ""
+            else if (self.commits.len == 1)
+                " 1 commit "
+            else
+                std.fmt.allocPrint(arena, " {d} commits ", .{self.commits.len}) catch return,
+            .worktree => " a folder next to this one ",
             .branch => if (input.subject_len >= 7)
                 std.fmt.allocPrint(arena, " from {s} ", .{input.subject()[0..7]}) catch return
             else
@@ -1350,6 +1701,13 @@ pub const App = struct {
             .discard => " Discard changes ",
             .merge => " Pull needs a merge ",
             .abort => " Abort the merge ",
+            .search => " Search ",
+            .revert => " Undo a commit ",
+            .worktree => if (input.subject_len >= 7)
+                std.fmt.allocPrint(arena, " New worktree from {s} ", .{input.subject()[0..7]}) catch return
+            else
+                " New worktree ",
+            .remove_worktree => " Remove worktree ",
         };
         const title_end = put(sheet, 2, 0, inner, title, .{ .fg = tone, .bg = bg, .bold = true });
         const summary_x = width -| (2 + summary_width);
@@ -1365,6 +1723,8 @@ pub const App = struct {
             const placeholder: []const u8 = switch (input.kind) {
                 .branch => "Name, for example fix/login",
                 .stash => "Name, optional",
+                .search => "Message, author, branch or commit id",
+                .worktree => "Branch, for example fix/login",
                 else => "What did you change?",
             };
             _ = put(sheet, 3, line, room, fit(arena, sheet, placeholder, room), .{ .fg = self.theme.faint(), .bg = field_bg });
@@ -1481,21 +1841,32 @@ pub const App = struct {
 
         var col = put(bar, 1, 0, bar.width, std.fs.path.basename(self.repo.root), .{ .bg = bg, .bold = true });
 
+        var limit = bar.width;
+        if (self.filter().len > 0 and bar.width >= 24) {
+            const room = bar.width / 2;
+            const label = std.fmt.allocPrint(arena, " {s} ✕ ", .{fit(arena, bar, self.filter(), room -| 4)}) catch return;
+            const width = bar.gwidth(label);
+            limit = bar.width - width - 1;
+            _ = put(bar, limit, 0, bar.width, label, .{ .fg = .{ .rgb = self.theme.bg }, .bg = self.theme.accent(), .bold = true });
+            self.addHit(limit, bar.width, 0, .clear_search);
+            limit -|= 1;
+        }
+
         const current = self.currentWorktree() orelse return;
         const branch = current.branch orelse current.head[0..@min(current.head.len, 7)];
         const branch_start = col + 1;
-        col = put(bar, col + 2, 0, bar.width, branch, .{ .fg = self.theme.muted(), .bg = bg });
-        col = put(bar, col + 1, 0, bar.width, if (self.focus == .sidebar) "▴" else "▾", .{ .fg = self.theme.accent(), .bg = bg });
+        col = put(bar, col + 2, 0, limit, branch, .{ .fg = self.theme.muted(), .bg = bg });
+        col = put(bar, col + 1, 0, limit, if (self.focus == .sidebar) "▴" else "▾", .{ .fg = self.theme.accent(), .bg = bg });
         self.addHit(branch_start, col + 1, 0, .toggle_focus);
 
         const status = current.status;
         if (status.ahead > 0) {
             const text = std.fmt.allocPrint(arena, "↑{d}", .{status.ahead}) catch return;
-            col = put(bar, col + 2, 0, bar.width, text, .{ .fg = self.theme.positive(), .bg = bg });
+            col = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.positive(), .bg = bg });
         }
         if (status.behind > 0) {
             const text = std.fmt.allocPrint(arena, "↓{d}", .{status.behind}) catch return;
-            col = put(bar, col + 2, 0, bar.width, text, .{ .fg = self.theme.warning(), .bg = bg });
+            col = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.warning(), .bg = bg });
         }
         if (self.merge.active) {
             const text = if (self.merge.conflicts.len > 0)
@@ -1505,11 +1876,11 @@ pub const App = struct {
                 }) catch return
             else
                 "● merging, ready to commit";
-            _ = put(bar, col + 2, 0, bar.width, text, .{ .fg = self.theme.negative(), .bg = bg, .bold = true });
+            _ = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.negative(), .bg = bg, .bold = true });
         } else if (status.changes > 0) {
             const noun: []const u8 = if (status.changes == 1) "change" else "changes";
             const text = std.fmt.allocPrint(arena, "● {d} {s}", .{ status.changes, noun }) catch return;
-            _ = put(bar, col + 2, 0, bar.width, text, .{ .fg = self.theme.warning(), .bg = bg });
+            _ = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.warning(), .bg = bg });
         }
     }
 
@@ -1529,6 +1900,7 @@ pub const App = struct {
             list[1] = .{ .key = if (compact) null else "esc", .label = "cancel", .action = .cancel };
             return list;
         }
+        if (self.menu != null) return &.{};
         if (self.diff_view != null) {
             if (tiny) return &.{
                 .{ .label = "‹ file", .action = .previous_file },
@@ -1560,13 +1932,13 @@ pub const App = struct {
             hints.appendSlice(arena, if (compact) &.{
                 .{ .label = if (tiny) "go" else "go to commit", .action = .activate },
                 .{ .label = "graph", .action = .toggle_focus },
-                .{ .label = "quit", .action = .quit },
+                .{ .label = "more", .action = .more },
             } else &.{
                 .{ .key = "enter", .label = "go to commit", .action = .activate },
                 .{ .key = "s", .label = "switch", .action = .switch_branch },
                 .{ .key = "m", .label = "merge", .action = .merge_branch },
                 .{ .key = "x", .label = "delete", .action = .discard },
-                .{ .key = "n", .label = "new branch", .action = .new_branch },
+                .{ .key = ".", .label = "more", .action = .more },
                 .{ .key = "esc", .label = "close", .action = .toggle_focus },
             }) catch return &.{};
             return hints.items;
@@ -1580,6 +1952,7 @@ pub const App = struct {
             else
                 .{ .label = "pull", .action = .pull }) catch return &.{};
             hints.append(arena, .{ .label = "branches", .action = .toggle_focus }) catch return &.{};
+            hints.append(arena, .{ .label = "more", .action = .more }) catch return &.{};
             return hints.items;
         }
 
@@ -1594,7 +1967,6 @@ pub const App = struct {
             hints.append(arena, .{ .key = "enter", .label = "open diff", .action = .activate }) catch return &.{};
             if (self.filesAvailable()) hints.append(arena, .{ .key = "→", .label = "files", .action = .focus_files }) catch return &.{};
             hints.appendSlice(arena, self.rowActions()) catch return &.{};
-            hints.append(arena, .{ .key = "n", .label = "new branch", .action = .new_branch }) catch return &.{};
         }
         if (self.hasChanges() or self.merge.active) hints.append(arena, .{ .key = "c", .label = "commit", .action = .commit }) catch return &.{};
         if (self.merge.active) {
@@ -1604,6 +1976,7 @@ pub const App = struct {
             hints.append(arena, .{ .key = "u", .label = "pull", .action = .pull }) catch return &.{};
         }
         hints.append(arena, .{ .key = "tab", .label = "branches", .action = .toggle_focus }) catch return &.{};
+        hints.append(arena, .{ .key = ".", .label = "more", .action = .more }) catch return &.{};
         return hints.items;
     }
 
@@ -1617,10 +1990,22 @@ pub const App = struct {
         if (hints.len > 0) {
             const count: u16 = @intCast(hints.len);
             const cell = bar.width / count;
+            var natural: u16 = 0;
+            var cramped = false;
+            for (hints, 0..) |hint, position| {
+                const label_width = bar.gwidth(hint.label);
+                const lead_width: u16 = if (position > 0) 1 else 0;
+                natural += label_width + lead_width;
+                if (label_width + lead_width + 2 > cell) cramped = true;
+            }
+            const weighted = cramped and natural <= bar.width;
+            const padding: u16 = if (weighted) (bar.width - natural) / count else 0;
+            var next_start: u16 = 0;
             for (hints, 0..) |hint, position| {
                 const index: u16 = @intCast(position);
-                const start = index * cell;
-                const end = if (index + 1 == count) bar.width else start + cell;
+                const start = if (weighted) next_start else index * cell;
+                const end = if (index + 1 == count) bar.width else if (weighted) start + bar.gwidth(hint.label) + (if (index > 0) @as(u16, 1) else 0) + padding else start + cell;
+                next_start = end;
                 if (index > 0) bar.writeCell(start, 1, .{
                     .char = .{ .grapheme = "│", .width = 1 },
                     .style = .{ .fg = self.theme.line(), .bg = bg },

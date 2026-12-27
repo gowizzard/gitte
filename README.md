@@ -98,11 +98,28 @@ With mouse or finger: The footer shows the actions available for the selected ro
 > [!NOTE]
 > Deleting only works if the branch's commits also exist elsewhere, and the branch on the remote is kept. You cannot lose work by deleting a branch.
 
+### More
+
+The footer only shows what you need all the time. Everything else is behind `more`, or `.` on the keyboard: a short list that fits the selected row and shows the key for each entry, so the keys below are shortcuts and nothing you have to learn.
+
+| Key | Action |
+|---|---|
+| `.` | Open the list of further actions for the selected row |
+| `/` | Search the commits while you type: message, author, branch name or the start of a commit id. `Esc` or the `✕` in the header shows all commits again |
+| `y` | Copy the commit id, the branch name, the file path or the folder of a worktree |
+| `v` | Undo the selected commit with a new commit that takes its changes back |
+| `w` | Open a branch in a new worktree, a second folder next to the repository |
+| `x` | On a worktree in the branch list: remove its folder |
+
+- **Undo:** Nothing is removed from the history, so this also works for commits that are pushed. If later commits changed the same lines, Gitte says so and changes nothing. A merge commit cannot be undone this way.
+- **Worktrees:** The folder is created next to the repository and named after it and the branch, for example `shop-fix-login`. A name that is not a branch yet becomes a new branch. Removing a worktree keeps its branch and is refused while the folder has uncommitted changes.
+- **Copy** uses the terminal's clipboard (OSC 52). In a terminal without it nothing is copied.
+
 ### Mouse, touch and small terminals
 
 Click to select, the mouse wheel scrolls, the hints in the footer are buttons, and clicking a file opens its diff.
 
-Below 84 columns `gitte` switches to a narrow view. It shows the graph with a card for the selected entry below it, in two lines per commit below 60 columns, and the footer consists of tappable words such as `diff`, `commit`, `pull` and `branches`. A second tap on the selected entry also opens the diff. This works down to about 27 columns.
+Below 84 columns `gitte` switches to a narrow view. It shows the graph with a card for the selected entry below it, in two lines per commit below 60 columns, and the footer consists of tappable words such as `diff`, `commit`, `pull`, `branches` and `more`. A second tap on the selected entry also opens the diff. This works down to about 27 columns.
 
 ### Showing changes
 
@@ -158,7 +175,7 @@ Use `gitte` for Git work: `gitte status --json`, `gitte diff --json`, `gitte com
 | Command | Effect |
 |---|---|
 | `gitte status` | Branch, distance to the remote and uncommitted changes |
-| `gitte log [-n N]` | The latest commits of all branches, 20 without `-n` |
+| `gitte log [-n N] [--search TEXT]` | The latest commits of all branches, 20 without `-n`; with `--search` only those with `TEXT` in the message, author or a branch name |
 | `gitte branches` | Worktrees, branches and branches that exist only on the remote |
 | `gitte diff [REVISION]` | Changes as a patch, with `--json` as a list of files |
 | `gitte commit -m MESSAGE [PATH...]` | Commit all uncommitted changes, with `PATH` only these files |
@@ -170,6 +187,8 @@ Use `gitte` for Git work: `gitte status --json`, `gitte diff --json`, `gitte com
 | `gitte stash`, `gitte stash apply [INDEX]`, `gitte stash drop INDEX` | Stash changes, restore them, delete a stash |
 | `gitte discard PATH...` | Discard the changes to these files |
 | `gitte abort` | Abort a merge that stopped on conflicts |
+| `gitte revert REVISION` | Undo a commit with a new commit |
+| `gitte worktree add BRANCH [PATH]`, `gitte worktree remove PATH\|BRANCH` | Open a branch in a second folder, or remove that folder |
 | `gitte fetch` | Fetch from the remote without changing anything |
 | `gitte reload` | Every open `gitte` for this repository reloads |
 | `gitte select REVISION` | Every open `gitte` selects this commit |

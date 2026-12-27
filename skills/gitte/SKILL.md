@@ -31,6 +31,7 @@ Use `git` instead for history rewriting, tags, blame, cherry-picks, remotes and 
 |---|---|
 | `gitte status --json` | Branch, head, distance to the remote, stashes, merge state, conflicts and changes |
 | `gitte log -n 20 --json` | The newest commits of all branches |
+| `gitte log --search "TEXT" --json` | Commits with TEXT in the message, the author or a branch name, or whose id starts with TEXT |
 | `gitte branches --json` | Worktrees, local branches and branches that exist only on the remote |
 | `gitte diff --json` | Changed files with added and deleted lines; without `--json` the patch |
 | `gitte diff REVISION` | The patch of a commit or a range such as `main..feature` |
@@ -53,6 +54,11 @@ Start with `gitte status --json`. It answers most questions in one call.
 | `gitte stash [-m NAME] --json` | Set all changes aside, including new files |
 | `gitte stash apply [INDEX] --json` | Bring a stash back and remove it |
 | `gitte abort --json` | Abort a merge that stopped at conflicts |
+| `gitte revert REVISION --json` | Undo a commit with a new commit; fails and changes nothing when later commits touched the same lines |
+| `gitte worktree add BRANCH [PATH] --json` | Open a branch in a second folder next to the repository; the result has its `path` |
+| `gitte worktree remove PATH\|BRANCH --json` | Remove that folder, the branch stays; refused while it has uncommitted changes |
+
+To take back a commit that is already pushed, use `gitte revert`. Use a worktree when you need a second branch checked out without disturbing the files the person is working on, and work in it with `-C PATH`.
 
 There is no staging step: name the files in `gitte commit` when only some of them belong in the commit. Hooks and signing apply as in the shell, and no editor is started.
 

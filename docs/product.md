@@ -43,9 +43,17 @@ What follows for `gitte`:
 - Below 60 columns a commit takes two rows: subject on top, labels and age below. On one row the labels were no longer readable (`featu…`, `origi…`).
 - Destructive actions need a confirmation in full words and must never be just one key press away. This applies as soon as writing actions exist.
 
+## Keeping it light
+
+Decision with Jonas Kwiedor, 2026-12-27: Gitte may be able to do a lot, but must never look overloaded. For every new action this means:
+
+- The footer stays as it is. It shows the actions for the selected row that are needed all the time, and one entry `more`.
+- Everything else goes into the `more` list (`.`). It only lists what fits the selected row, in plain words, with its key next to it. Nobody has to learn a key to reach an action, and by touch every action is one tap on `more` and one on the entry.
+- A new action gets no permanent place on the screen. Information such as the search text appears only while it applies.
+
 ## Order
 
 1. Remote status on the branch through the HTTP API of GitLab and GitHub
-2. Writing Git actions. As of 2026-12-26 there are commit with selection of individual files, amend the last commit, push, fetch, pull and merge with conflict display, switch, create, merge and delete branches, stash, and discard. Deliberately not planned (decision with Jonas Kwiedor, 2026-12-26): rebase with reordering, cherry-pick, creating tags, bisect, submodules, selection of individual lines.
+2. Writing Git actions. Since 2026-12-27 also undoing a commit (revert) and creating and removing worktrees. As of 2026-12-26 there are commit with selection of individual files, amend the last commit, push, fetch, pull and merge with conflict display, switch, create, merge and delete branches, stash, and discard. Deliberately not planned (decision with Jonas Kwiedor, 2026-12-26): rebase with reordering, cherry-pick, creating tags, bisect, submodules, selection of individual lines.
 3. Control from outside: commands without an interface with `--json`, plus `reload` and `select` for a running gitte, exist since 2026-12-26, see `docs/architecture.md`. Open: opening the diff, the branch list and the commit dialog from outside.
 4. Review comments with a way back to the agent
