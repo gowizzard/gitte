@@ -9,10 +9,6 @@
 
 <p align="center"><strong>The Git client for the terminal, built for developers and AI agents.</strong></p>
 
-<p align="center">
-  <img src="docs/images/demo.gif" alt="Gitte showing the commit graph, a diff, a commit and a push" width="900">
-</p>
-
 Gitte shows your repository as a colored commit graph, puts the uncommitted changes at the top, and commits, pushes and pulls with one key each. You do not need to know Git to use it. Every action works with the keyboard, the mouse or a finger, and every action is also a command with JSON output, so that a coding agent works with the same tool as you do.
 
 ```sh
@@ -21,6 +17,10 @@ gitte
 ```
 
 ## Why Gitte
+
+<p align="center">
+  <img src="docs/images/demo.gif" alt="Gitte showing the commit graph, a diff, a commit and a push" width="900">
+</p>
 
 - **Made for people who do not live in Git.** Few keys, plain words in the footer, one main view. No raw Git output and no editor that opens on you.
 - **Made for agents.** `gitte status --json`, `gitte commit`, `gitte push` and the rest give an agent structured results and errors that say what to do next. `gitte show` lets the agent put its changes in front of you.
@@ -31,11 +31,12 @@ gitte
 
 ## Installation
 
-Gitte is available through [Homebrew](https://brew.sh) for macOS and Linux, on ARM64 and x86_64 each. There are no other package managers such as Apt yet.
-
 ```sh
 brew install gowizzard/tap/gitte
 ```
+
+> [!NOTE]
+> Gitte is available through [Homebrew](https://brew.sh) for macOS and Linux, on ARM64 and x86_64 each. There are no other package managers such as Apt yet.
 
 To build it yourself you need Zig 0.17.1 and Git:
 
@@ -44,7 +45,8 @@ zig build -Doptimize=ReleaseSafe
 rm -f ~/.local/bin/gitte && cp zig-out/bin/gitte ~/.local/bin/gitte
 ```
 
-Delete the old file first and then copy. If you only overwrite it, macOS kills the program at startup with signal 9.
+> [!WARNING]
+> Delete the old file first and then copy. If you only overwrite it, macOS kills the program at startup with signal 9.
 
 ## Usage
 
@@ -92,7 +94,10 @@ Without `PATH`, `gitte` uses the repository of the current directory. At startup
 | `x` | Delete this branch locally |
 | `n` | Create a new branch at the selected commit and switch to it |
 
-With mouse or finger: The footer shows the actions available for the selected row and is clickable. In a narrow pane these are buttons on the card. `+ New branch` is at the top of the branch list. Deleting only works if the branch's commits also exist elsewhere; the branch on the remote is kept. A branch that exists only on the remote is created locally when you switch to it. Uncommitted changes come along as long as the switch would not overwrite them.
+With mouse or finger: The footer shows the actions available for the selected row and is clickable. In a narrow pane these are buttons on the card. `+ New branch` is at the top of the branch list. A branch that exists only on the remote is created locally when you switch to it. Uncommitted changes come along as long as the switch would not overwrite them.
+
+> [!NOTE]
+> Deleting only works if the branch's commits also exist elsewhere, and the branch on the remote is kept. You cannot lose work by deleting a branch.
 
 ### Mouse, touch and small terminals
 
@@ -112,7 +117,10 @@ gitte show [REVISION] [-C PATH]
 | `gitte show HEAD~1` | a commit |
 | `gitte show main..feature` | the difference between two states |
 
-In a Rex pane the command opens the changes in a floating pane in the same window and returns immediately, so an agent can show you what it changed. Another call replaces the previous floating pane. For an unknown revision the command exits with code 1 without opening anything. Outside Rex it shows the changes in the same terminal, and prints the patch as text when the output is redirected.
+> [!TIP]
+> In a Rex pane the command opens the changes in a floating pane in the same window and returns immediately, so an agent can show you what it changed. Another call replaces the previous floating pane.
+
+For an unknown revision the command exits with code 1 without opening anything. Outside Rex it shows the changes in the same terminal, and prints the patch as text when the output is redirected.
 
 ## Agents
 
@@ -135,7 +143,10 @@ gitte skill install
 | `gitte skill install opencode` | OpenCode, in `~/.agents/skills` |
 | `gitte skill install copilot` | GitHub Copilot, in `~/.agents/skills` |
 
-With `--project` the skill goes into the current directory instead (`.claude/skills` and `.agents/skills`), so that you can commit it and everyone on the project gets it. `gitte skill` prints the skill without installing it.
+> [!TIP]
+> With `--project` the skill goes into the current directory instead (`.claude/skills` and `.agents/skills`), so that you can commit it and everyone on the project gets it.
+
+`gitte skill` prints the skill without installing it.
 
 For an agent without skills, add this to the `AGENTS.md` of your project:
 
@@ -177,6 +188,9 @@ gitte commit -m "fix: round totals to cents" --json
   "error": "pull first, the remote is ahead"
 }
 ```
+
+> [!CAUTION]
+> `gitte discard` cannot be undone: a changed or deleted file goes back to the last commit, a new file is deleted.
 
 An open `gitte` reloads on its own after `gitte commit`, `gitte push` and `gitte pull`. With `gitte select` an agent can show you in the graph which commit it means.
 
