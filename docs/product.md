@@ -17,12 +17,12 @@ As of 2026-12-26, from the READMEs and documentation of lazygit, gitui, tig, mdi
 
 | Gap | In gitte |
 |---|---|
-| Graph and agent review never in the same tool | Graph and diff view exist, comments are missing |
-| Agent tools can hardly do Git (rebase, stash, push) | missing |
+| Graph and agent review never in the same tool | present: comments on diff lines, read by the agent with `gitte review` |
+| Agent tools can hardly do Git (rebase, stash, push) | present as commands with `--json`, without rebase |
 | No Git client shows the worktree status | present |
-| Hardly any way back to the agent, mostly just the clipboard | missing |
+| Hardly any way back to the agent, mostly just the clipboard | present: `gitte review --json`, and the clipboard as a second way |
 | lazygit, gitui and tig cannot be controlled from outside | commands with `--json`, plus `reload` and `select` for a running gitte |
-| No GitLab merge request or pipeline status in any Git client | missing |
+| No GitLab merge request or pipeline status in any Git client | present for the current branch, GitLab and GitHub |
 | No agent tool addresses small terminals | present |
 | Agent dashboards require tmux | Rex is optional |
 
@@ -53,7 +53,7 @@ Decision with Jonas Kwiedor, 2026-12-27: Gitte may be able to do a lot, but must
 
 ## Order
 
-1. Remote status on the branch through the HTTP API of GitLab and GitHub
+1. Remote status on the branch through the HTTP API of GitLab and GitHub. Exists since 2026-12-27 for the current branch. Open: the status of other branches in the branch list, and a pull request from a fork.
 2. Writing Git actions. Since 2026-12-27 also undoing a commit (revert) and creating and removing worktrees. As of 2026-12-26 there are commit with selection of individual files, amend the last commit, push, fetch, pull and merge with conflict display, switch, create, merge and delete branches, stash, and discard. Deliberately not planned (decision with Jonas Kwiedor, 2026-12-26): rebase with reordering, cherry-pick, creating tags, bisect, submodules, selection of individual lines.
 3. Control from outside: commands without an interface with `--json`, plus `reload` and `select` for a running gitte, exist since 2026-12-26, see `docs/architecture.md`. Open: opening the diff, the branch list and the commit dialog from outside.
-4. Review comments with a way back to the agent
+4. Review comments with a way back to the agent. Exist since 2026-12-27, see `docs/architecture.md`. Open: telling an agent that waits that new comments are there.

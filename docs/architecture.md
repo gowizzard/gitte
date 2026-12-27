@@ -1,123 +1,173 @@
-# Architektur
+# Architecture
 
-## Module
+## Modules
 
-| Datei | Aufgabe | Abhängigkeiten |
+| File | Task | Depends on |
 |---|---|---|
-| `src/git.zig` | ruft `git` auf und parst Log, Worktrees, Status, Branches und Commit-Details | nur `std` |
-| `src/graph.zig` | berechnet aus Commits und Eltern die Lanes des Graphen | nur `std` |
-| `src/diff.zig` | zerlegt einen Patch in Dateien mit Status und in Zeilen mit alter und neuer Zeilennummer | nur `std` |
-| `src/root.zig` | Modul `gitte`, bündelt `git`, `graph` und `diff` | |
-| `src/rex.zig` | öffnet und schließt Rex-Splits und Floating Panes über die `rex`-CLI | nur `std` |
-| `src/theme.zig` | leitet Farben aus der Hintergrundfarbe des Terminals ab | libvaxis |
-| `src/ui.zig` | Hilfen zum Schreiben und Kürzen von Text | libvaxis |
-| `src/diff_view.zig` | Diff-Ansicht: eine Datei zur Zeit, daneben Commit und Dateiliste | libvaxis |
-| `src/app.zig` | Zustand, Eingabe und Zeichnen | alles |
-| `src/cli.zig` | Befehle ohne Oberfläche: `status`, `log`, `branches`, `diff`, `commit`, `push`, `pull` | `gitte`, kein libvaxis |
-| `src/control.zig` | Kanal zu einem laufenden `gitte`: anmelden, Nachricht senden, Nachricht abholen | nur `std` |
-| `src/main.zig` | Argumente, Unterbefehl `show`, Verteilung auf `cli.zig` | alles |
+| `src/git.zig` | calls `git` and parses log, worktrees, status, branches and commit details | only `std` |
+| `src/graph.zig` | computes the lanes of the graph from commits and their parents | only `std` |
+| `src/diff.zig` | splits a patch into files with a status and lines with old and new line number | only `std` |
+| `src/forge.zig` | asks the HTTP API of GitLab or GitHub for the pipeline and the merge or pull request of a branch | only `std` |
+| `src/review.zig` | reads and writes the comments a person leaves on diff lines | only `std` |
+| `src/root.zig` | module `gitte`, bundles `git`, `graph`, `diff`, `forge` and `review` | |
+| `src/rex.zig` | opens and closes Rex splits and floating panes through the `rex` CLI | only `std` |
+| `src/theme.zig` | derives colors from the background color of the terminal | libvaxis |
+| `src/ui.zig` | helpers for writing and shortening text | libvaxis |
+| `src/diff_view.zig` | diff view: one file at a time, next to it the commit and the file list | libvaxis |
+| `src/app.zig` | state, input and drawing | everything |
+| `src/cli.zig` | commands without an interface | `gitte`, no libvaxis |
+| `src/control.zig` | channel to a running `gitte`: register, send a message, fetch a message | only `std` |
+| `src/skill.zig` | prints and installs the skill for coding agents | only `std` |
+| `src/main.zig` | arguments, subcommand `show`, dispatch to `cli.zig` | everything |
 
-## Graph-Layout
+## Graph layout
 
-Jede Zeile ist ein Commit. Eine Lane ist eine Spalte, die auf einen bestimmten Commit wartet.
+Every row is a commit. A lane is a column that waits for a certain commit.
 
-- Der erste Elternteil behält immer die Lane des Commits. Dadurch bleibt ein Branch bis zu seinem Abzweigpunkt in einer eigenen Spalte, wie in GitKraken.
-- Weitere Eltern (Merges) verbinden sich mit einer Lane, die schon auf sie wartet, oder bekommen die erste freie Lane.
-- Warten mehrere Lanes auf denselben Commit, nimmt er die linke, die anderen laufen in seiner Zeile zusammen.
-- Eine Lane belegt zwei Zellen: die Linie und den Zwischenraum für Querverbindungen. Die Farbe hängt an der Spalte.
-- Jede Zeile merkt sich in `below`, welche Lanes unter ihr weiterlaufen. Die schmale Ansicht zeichnet damit die zweite Zeile eines Commits.
+- The first parent always keeps the lane of the commit. This keeps a branch in its own column down to the point where it forked, as in GitKraken.
+- Further parents (merges) join a lane that already waits for them, or get the first free lane.
+- When several lanes wait for the same commit, it takes the left one and the others join in its row.
+- A lane takes two cells: the line and the gap for cross connections. The color belongs to the column.
+- Every row remembers in `below` which lanes continue under it. The narrow view uses this to draw the second row of a commit.
 
-## Zeilen, die keine Commits sind
+## Rows that are not commits
 
-Die Liste enthält neben Commits zwei weitere Arten von Zeilen, unterschieden über `git.Commit.kind`:
+Besides commits the list holds two more kinds of rows, told apart by `git.Commit.kind`:
 
-- **Offene Änderungen** (`changes`): Hat der aktuelle Worktree Änderungen, setzt `App.withChanges` eine Zeile ohne Hash an den Anfang, mit `HEAD` als Elternteil. Sie ist beim Start ausgewählt. Ihre Dateiliste kommt aus `git.Repo.changes`, der Diff ist derselbe wie bei `gitte show` ohne Revision.
-- **Stash** (`stash`): `git log` läuft mit `--exclude=refs/stash`, weil ein Stash aus zwei oder drei Commits besteht. `git.Repo.stashes` liest stattdessen `git stash list`, behält nur den ersten Elternteil, und `git.withStashes` setzt jeden Stash direkt über den Commit, auf dem er entstanden ist.
+- **Uncommitted changes** (`changes`): when the current worktree has changes, `App.withChanges` puts a row without a hash at the top, with `HEAD` as its parent. It is selected at startup. Its file list comes from `git.Repo.changes`, the diff is the same as `gitte show` without a revision.
+- **Stash** (`stash`): `git log` runs with `--exclude=refs/stash`, because a stash consists of two or three commits. `git.Repo.stashes` reads `git stash list` instead, keeps only the first parent, and `git.withStashes` puts every stash right above the commit it was made on.
 
-Branches, Remotes und Tags erkennt `parseRefs` an den vollen Namen (`--decorate=full`), nicht am Namen des Remotes.
+`parseRefs` recognizes branches, remotes and tags by their full names (`--decorate=full`), not by the name of the remote.
 
-## Ansichten
+## Views
 
-| Breite | Ansicht |
+| Width | View |
 |---|---|
-| ab 110 Spalten | Graph und Detailspalte |
-| 84 bis 109 | Graph, ab 18 Zeilen mit Karte zum gewählten Eintrag darunter |
-| 60 bis 83 | schmale Ansicht: Graph mit Karte darunter |
-| unter 60 | wie darüber, aber jeder Commit belegt zwei Zeilen: Betreff, darunter Labels und Alter, ohne Label Autor und Alter |
+| from 110 columns | graph and detail column |
+| 84 to 109 | graph, from 18 rows on with a card for the selected entry below |
+| 60 to 83 | narrow view: graph with a card below |
+| below 60 | as above, but every commit takes two rows: subject, below it labels and age, without a label author and age |
 
-Die Liste der Worktrees und Branches ist nicht dauerhaft sichtbar. `Tab` oder ein Klick auf den Branch-Namen im Kopf klappt sie auf: ab 84 Spalten als Panel über dem linken Rand des Graphen, darunter als eigene Seite. Eine Auswahl springt zum Commit und klappt sie wieder zu. Jonas Kwiedor hat das am 2026-12-26 so entschieden, weil eine Auswahl ohnehin immer zum Graph zurückführte und die feste Spalte 30 Spalten kostete. Die Liste zeigt Worktrees, lokale Branches mit ihrem Abstand zum Upstream und die Branches, die es nur auf einem Remote gibt.
+The list of worktrees and branches is not visible all the time. `Tab` or a click on the branch name in the header opens it: from 84 columns on as a panel over the left edge of the graph, below that as its own page. A selection jumps to the commit and closes it. Jonas Kwiedor decided this on 2026-12-26, because a selection always led back to the graph anyway and the fixed column cost 30 columns. The list shows worktrees, local branches with their distance to the upstream, and the branches that only exist on a remote.
 
-Ab 110 Spalten ist die Commit-Liste höchstens 150 Spalten breit, der Rest geht an die Detailspalte. Sonst stehen Autor und Alter auf sehr breiten Bildschirmen weit von der Nachricht entfernt.
+From 110 columns on the commit list is at most 150 columns wide, the rest goes to the detail column. Otherwise author and age end up far away from the message on very wide screens.
 
-In der breiten Ansicht steht die Spalte mit Branches und Tags links vom Graph und ist mit einer Linie in der Farbe der Lane mit dem Commit verbunden.
+In the wide view the column with branches and tags is left of the graph and connected to the commit with a line in the color of the lane.
 
-## Schreibende Aktionen
+## The more list
 
-Commit, Push und Pull laufen über `git.Repo.act`. Die Funktion liefert statt eines Fehlers ein `Outcome` mit einem Satz, den `git.explain` aus der Ausgabe von Git bildet. `gitte` zeichnet vor dem Aufruf einmal neu, damit `committing…` sichtbar ist, und lädt danach alles neu.
+Decision with Jonas Kwiedor, 2026-12-27: the tool may do a lot but must never look overloaded, see `docs/product.md`. So actions that are not needed all the time have no place of their own on the screen. The footer has one entry `more` (`.`), which opens a sheet at the bottom (`App.menu`, `App.menuItems`, `App.drawMenu`).
 
-- **Commit:** `git add -A`, dann `git commit -m`. Hooks und Signaturen gelten wie in der Shell. Ohne Auswahl gehen alle Änderungen in den Commit. Abgewählte Dateien merkt sich die Oberfläche nur im Speicher (`App.skipped`), der Index von Git bleibt unberührt; der Commit läuft dann als `git add -A -- <Pfade>` und `git commit -m <Nachricht> -- <Pfade>`. Eine eigene Ansicht für „staged“ und die Auswahl einzelner Zeilen gibt es bewusst nicht, das wäre mehr, als gitte braucht (2026-12-26). Die Nachricht kommt aus einer Leiste am unteren Rand über die ganze Breite, Git startet keinen Editor. Die Leiste liegt bewusst unten und nicht in der Mitte, damit der Graph sichtbar bleibt (Wunsch von Jonas Kwiedor, 2026-12-26). Das Feld bricht auf bis zu drei Zeilen um.
-- **Push:** `git push`, ohne Upstream `git push --set-upstream <erstes Remote> <branch>`. Nie mit `--force`.
-- **Pull:** `git pull --ff-only`. Meldet Git, dass beide Seiten Commits haben, fragt die Oberfläche nach und ruft `git pull --no-rebase --no-edit` auf; als Befehl verlangt das `--merge`. Einen Rebase gibt es nicht.
-- **Merge mit Konflikten:** `git.Repo.mergeState` meldet einen laufenden Merge (`MERGE_HEAD` existiert) und die Dateien mit Konflikt. Als Konflikt gilt eine unmerged Datei, in der `git grep` noch eine Zeile findet, die mit `<<<<<<< ` beginnt. So verschwindet eine Datei aus der Liste, sobald jemand sie im Editor bereinigt hat, ohne dass `git add` nötig ist. Konflikte ohne Marker (Binärdateien, gelöscht gegen geändert) erkennt das nicht, dort gilt der Stand im Arbeitsverzeichnis. Solange Konflikte offen sind, ist der Commit gesperrt. `git merge --abort` bricht ab. Während eines Merges gibt es keine Dateiauswahl und kein Verwerfen.
-- **Branch wechseln und anlegen:** `git switch <branch>`, für einen Branch nur auf dem Remote `git switch --track <remote>/<branch>`, neu mit `git switch --create <name> [<start>]`. Im Namen wird ein Leerzeichen beim Tippen zu `-`.
-- **Verwerfen:** Ist die Datei in `HEAD`, dann `git restore --source=HEAD --staged --worktree`, sonst `git rm --cached` und `git clean --force`. Pfade gehen als `:(top,literal)` an Git, damit Sonderzeichen nicht als Muster gelten. Die Oberfläche fragt immer nach; der Befehl `gitte discard` verlangt ausdrückliche Pfade und kennt kein „alles“.
-- **Fetch:** `git fetch --all --prune --quiet` bei `r` und als Befehl. Beim Start läuft derselbe Fetch nebenläufig (`App.fetchInBackground`) und meldet sich mit dem Ereignis `refresh`; dafür ist `core.sshCommand=ssh -o BatchMode=yes` gesetzt, damit SSH nicht ungefragt im Terminal nach einer Passphrase fragt. Wer ein eigenes `core.sshCommand` nutzt, bekommt beim Start deshalb keinen Fetch, `r` nutzt die normale Einstellung.
-- **Letzten Commit korrigieren:** `git commit --amend`, nur solange `HEAD` nicht im Upstream enthalten ist (`git merge-base --is-ancestor HEAD @{upstream}`), sonst müsste der Push überschreiben. Der Text der alten Nachricht unterhalb der ersten Zeile bleibt erhalten.
-- **Stash:** `git stash push --include-untracked`, zurückholen mit `git stash pop`, löschen mit `git stash drop`. Die Oberfläche kennt den Stash über seinen Commit-Hash und sucht daraus `stash@{n}`. Kollidiert ein Stash mit offenen Änderungen, behält Git ihn; diese Konflikte zeigt gitte nicht als Merge an (kein `MERGE_HEAD`).
-- **Branch mergen und löschen:** `git merge --no-edit <branch>` mit derselben Konfliktbehandlung wie beim Pull, `git branch --delete` ohne `--force`, damit kein Commit verloren geht.
-- **Aktionen der Zeile:** `App.rowActions` liefert zur ausgewählten Zeile die möglichen Aktionen. In der breiten Ansicht stehen sie nur als Tastenhinweise in der Fußzeile; Kästchen und eine Aktionsliste in der Detailspalte wurden ausprobiert und verworfen, weil sie die Spalte unruhig machten (Jonas Kwiedor, 2026-12-26). Die Karte im schmalen Pane zeichnet sie als Knöpfe über die volle Breite.
-- **Bedienung mit dem Finger:** Unter 84 Spalten und ab 20 Zeilen ist die Fußzeile eine drei Zeilen hohe Leiste mit gleich breiten Feldern (`App.drawTabBar`), Meldungen stehen in ihrer obersten Zeile. Die Knöpfe der Karte und der Eingabeleiste teilen sich dort die volle Breite. `Hit.last_row` erlaubt Flächen über mehrere Zeilen.
-- `GIT_TERMINAL_PROMPT=0` ist gesetzt, damit Git nicht im Terminal nach einem Passwort fragt und die Oberfläche zerstört. Zugangsdaten müssen aus dem SSH-Agenten oder einem Credential Helper kommen.
+- `menuItems` builds the list for the selected row and the focus: search, copy, undo, new branch and new worktree on a commit; copy and worktree on a branch; copy and remove on a worktree; the link of the merge or pull request when there is one.
+- Every entry carries its key. The key works without opening the list, the list is how people find it. In the narrow view the keys are hidden and every entry is two rows high for a finger.
+- While the list is open it takes all keys and clicks. A click outside closes it.
+- The tab bar of the narrow view gives every field the width of its label once the labels no longer fit equal fields, so five entries still fit 27 columns.
 
-Anklickbare Flächen stehen in `App.hits` mit Zeile und Spalten. Fußzeile, Leiste und Knöpfe tragen sich dort beim Zeichnen ein. Commit-Nachricht, Branch-Name und alle Rückfragen (Verwerfen, Merge, Abbruch) nutzen dieselbe Leiste am unteren Rand (`App.input` mit `Input.kind`); zerstörende Aktionen färben sie rot.
+## Search
 
-## Befehle ohne Oberfläche
+`/` opens the input bar and filters the loaded commits while the person types (`App.setFilter`, `App.applyFilter`). `git.matches` compares without case against the subject, the author, the names of branches and tags, and the start of the hash.
 
-Jede Aktion der Oberfläche gibt es auch als Befehl, damit Agenten ohne Pane arbeiten können. Oberfläche und Befehle rufen dieselben Funktionen in `git.zig` auf, deshalb gelten überall dieselben Regeln und Fehlersätze.
+- `App.all_commits` and `App.all_lanes` keep the full list from `data_arena`. `App.commits` and `App.lanes` are what is drawn: the full list, or the matches in `filter_arena`. The matches are laid out as single nodes without parents, because lanes between commits that are not shown would lie.
+- The search text stays in the header as a chip with `✕` while it applies. `Esc` in the graph or a click on the chip clears it. Cancelling the input clears it too; confirming with no match clears it and says so.
+- The row with the uncommitted changes never matches. `hasChanges` therefore looks at `all_commits`.
+- `gitte log --search TEXT` uses the same `git.matches` over the newest 3000 commits.
 
-Der Aufbau folgt der `rex`-CLI (geprüft am 2026-12-26 mit Rex 1.0.1): Befehle nach Lesen und Schreiben gruppiert, je Befehl eine Hilfe mit Beschreibung, Beispielen, Aufruf und Optionen, `--json` für Maschinen. Ghostty war auf dem Rechner nicht installiert und wurde nicht verglichen.
+The search does not look into file contents or diffs. That would need `git log -S` and a second kind of result.
 
-- Ohne `--json` ist die Ausgabe Text für Menschen und kein stabiles Format. Mit `--json` sind die Feldnamen die Schnittstelle, sie entsprechen den Strukturen in `git.zig`. Wer dort ein Feld umbenennt, ändert die Schnittstelle.
-- Ein Fehler endet mit Exit-Code 1. Ohne `--json` steht `gitte: <Satz>` auf stderr, mit `--json` steht `{"ok": false, "error": "<Satz>"}` auf stdout.
-- Schreibende Befehle antworten mit `"ok": true` und dem, was sich geändert hat.
-- Ein Argument, das kein Befehl ist, gilt als Pfad für die Oberfläche. Ein Ordner, der wie ein Befehl heißt, braucht deshalb `./status`.
+## Writing actions
 
-## Ein laufendes gitte steuern
+Commit, push and pull run through `git.Repo.act`. Instead of an error the function returns an `Outcome` with a sentence that `git.explain` builds from the output of Git. `gitte` draws once before the call so that `committing…` is visible, and loads everything again afterwards. That drawing empties the `frame_arena`: allocate what the call needs after `App.busy`, not before.
 
-`gitte reload` und `gitte select REVISION` wirken auf jede Oberfläche, die für dasselbe Repository offen ist. `commit`, `push` und `pull` senden danach von selbst `reload`.
+- **Commit:** `git add -A`, then `git commit -m`. Hooks and signing apply as in the shell. Without a selection all changes go into the commit. The interface remembers deselected files only in memory (`App.skipped`), the index of Git stays untouched; the commit then runs as `git add -A -- <paths>` and `git commit -m <message> -- <paths>`. There is deliberately no view for "staged" and no selection of single lines, that would be more than gitte needs (2026-12-26). The message comes from a bar at the bottom over the full width, Git starts no editor. The bar is at the bottom and not in the middle on purpose, so that the graph stays visible (wish of Jonas Kwiedor, 2026-12-26). The field wraps to up to three lines.
+- **Push:** `git push`, without an upstream `git push --set-upstream <first remote> <branch>`. Never with `--force`.
+- **Pull:** `git pull --ff-only`. When Git reports that both sides have commits, the interface asks and calls `git pull --no-rebase --no-edit`; as a command this needs `--merge`. There is no rebase.
+- **Merge with conflicts:** `git.Repo.mergeState` reports a running merge (`MERGE_HEAD` exists) and the files with a conflict. A conflict is an unmerged file in which `git grep` still finds a line that starts with `<<<<<<< `. So a file leaves the list as soon as someone cleaned it up in the editor, without `git add`. This does not see conflicts without markers (binary files, deleted against changed); there the state in the working directory counts. While conflicts are open the commit is locked. `git merge --abort` aborts. During a merge there is no file selection and no discard.
+- **Switching and creating a branch:** `git switch <branch>`, for a branch only on the remote `git switch --track <remote>/<branch>`, new with `git switch --create <name> [<start>]`. In the name a space becomes `-` while typing.
+- **Discard:** if the file is in `HEAD`, `git restore --source=HEAD --staged --worktree`, otherwise `git rm --cached` and `git clean --force`. Paths go to Git as `:(top,literal)` so that special characters do not count as patterns. The interface always asks; the command `gitte discard` needs explicit paths and knows no "everything".
+- **Fetch:** `git fetch --all --prune --quiet` on `r` and as a command. At startup the same fetch runs concurrently (`App.fetchInBackground`) and reports back with the event `refresh`; for this `core.sshCommand=ssh -o BatchMode=yes` is set, so that SSH does not ask for a passphrase in the terminal unasked. Whoever uses their own `core.sshCommand` therefore gets no fetch at startup, `r` uses the normal setting.
+- **Amending the last commit:** `git commit --amend`, only while `HEAD` is not contained in the upstream (`git merge-base --is-ancestor HEAD @{upstream}`), otherwise the push would have to overwrite. The text of the old message below the first line is kept.
+- **Stash:** `git stash push --include-untracked`, bring back with `git stash pop`, delete with `git stash drop`. The interface knows the stash by its commit hash and finds `stash@{n}` from it. When a stash collides with open changes Git keeps it; gitte does not show these conflicts as a merge (no `MERGE_HEAD`).
+- **Merging and deleting a branch:** `git merge --no-edit <branch>` with the same conflict handling as the pull, `git branch --delete` without `--force`, so that no commit is lost.
+- **Undoing a commit:** `git revert --no-edit <hash>` (`git.Repo.revert`). A merge commit is refused before Git runs (`<hash>^2` exists), because the person would have to choose a parent. When the revert stops at a conflict, `git revert --abort` runs right away and the action fails with a sentence; gitte has no view for a revert in progress, and `mergeState` only knows `MERGE_HEAD`. A commit whose changes the branch does not contain ends as "nothing to undo". The interface asks first, in normal color: nothing is lost, the commit can be undone again.
+- **Worktrees:** `git worktree add` and `git worktree remove` without `--force` (`git.Repo.addWorktree`, `removeWorktree`). The interface never asks for a folder: `git.worktreePath` puts it next to the repository as `<repository>-<branch with - for />`. An existing local branch is checked out, a branch only on the remote gets a tracking branch, any other name becomes a new branch from the selected commit. A folder that exists is refused before Git runs. Removing asks first and is red, since a folder leaves the disk; Git refuses it while the folder has uncommitted changes, and the branch always stays. The folder gitte runs in cannot be removed.
+- **Copy:** `y` writes the commit id, branch name, file path or worktree folder to the clipboard with OSC 52 through libvaxis. There is no other program involved, so it also works over SSH and in Rex. A terminal without OSC 52 ignores it silently.
+- **Actions of the row:** `App.rowActions` returns the possible actions for the selected row. In the wide view they are only key hints in the footer; boxes and an action list in the detail column were tried and dropped, because they made the column restless (Jonas Kwiedor, 2026-12-26). The card in the narrow pane draws them as buttons over the full width.
+- **Use with a finger:** below 84 columns and from 20 rows on the footer is a bar three rows high (`App.drawTabBar`), messages are in its top row. The buttons of the card and of the input bar share the full width there. `Hit.last_row` allows areas over several rows.
+- `GIT_TERMINAL_PROMPT=0` is set so that Git does not ask for a password in the terminal and destroy the interface. Credentials have to come from the SSH agent or a credential helper.
 
-Der Kanal besteht aus Dateien im Ordner `gitte` des Git-Verzeichnisses (`git rev-parse --absolute-git-dir`), also je Worktree getrennt und nie im Arbeitsverzeichnis sichtbar:
+Clickable areas are in `App.hits` with row and columns. Footer, bar and buttons register there while drawing. Commit message, branch name, search, comments and all questions (discard, merge, abort, undo, remove) use the same bar at the bottom (`App.input` with `Input.kind`); destructive actions color it red.
 
-- Die Oberfläche legt beim Start `<pid>.open` an und löscht die Datei beim Beenden.
-- Ein Befehl schreibt für jede `.open`-Datei `<pid>.draft` und benennt sie in `<pid>.inbox` um, damit die Oberfläche nie eine halbe Nachricht liest. Der Inhalt ist eine Zeile: `reload` oder `select <hash>`.
-- Die Oberfläche prüft alle 100 ms, ob ihre `.inbox` existiert, liest sie, löscht sie und führt die Nachricht aus. Das Löschen ist die Empfangsbestätigung.
-- Der Befehl wartet bis zu 1,5 Sekunden darauf. Bleibt die Datei liegen, ist der Prozess tot, und der Befehl räumt dessen Dateien weg. `instances` in der Antwort zählt nur bestätigte Empfänger.
+## Remote status
 
-Dateien statt Socket, weil `git` das einzige fremde Programm bleibt, kein Port und kein Pfad außerhalb des Repositorys nötig ist und der Kanal ohne Rex funktioniert. `select` löst die Revision vor dem Senden in einen Hash auf, die Oberfläche bekommt nie freie Eingaben.
+`src/forge.zig` shows the pipeline of the newest pushed commit and the open merge or pull request of the current branch. What the two services answer and which login they accept is in `docs/integrations/forges.md`.
+
+- The remote is the one the branch tracks, otherwise `origin`. `forge.parseRemote` reads host and project path from HTTPS, `ssh://` and `git@host:path` addresses. `github.com` is GitHub, every other host counts as GitLab, because that is by far the most common self-hosted service. `git config gitte.forge github|gitlab|none` overrides this.
+- Requests only go over HTTPS, through `std.http.Client`. No other program is called, `gh` and `glab` are not needed.
+- The token comes from the environment when its host matches (`GITHUB_TOKEN`, `GH_TOKEN`, and `GITLAB_TOKEN` for gitlab.com or the host in `GITLAB_HOST`), otherwise from `git credential fill` for that host. A token from the environment is never sent to a host it was not meant for. It goes out as a privileged header, which the client drops when a redirect leads to another host. Tokens are never printed or stored.
+- The pipeline is only asked for when the newest commit is pushed, otherwise the remote does not know it. On GitHub the state is the worst of all check runs of the commit, on GitLab the status of the newest pipeline for the commit.
+- In the interface one task runs for the whole session (`App.remoteInBackground`). `App.askRemote` hands it a query after every reload whose branch, head or remote changed, and wakes it through an `Io.Event`. The result comes back in a fixed-size struct under a mutex with the event `remote`, so no memory crosses between the tasks. While a pipeline runs, and for a short while after a push from the interface, the task asks again every 10 seconds.
+- The header shows a mark and a word for the pipeline and the number of the request, in the narrow view only the mark and the number. Nothing is shown when there is neither, when the host does not answer or when there is no login: the status is an extra, and a missing one is not an error in the interface. `gitte remote` says why.
+- A click on the number, `Y`, or the entry in the more list copies the link of the request. gitte opens no browser.
+
+## Review comments
+
+A person comments on a line of a diff, and the agent reads the comments.
+
+- In the diff view a click or tap on a line, or `c` for the first line on screen, opens the input bar. The comment is drawn under its line. The same action on a commented line edits it; saving it empty removes it. `y` copies all comments as text, for an agent that is not asked to read them itself.
+- `DiffView.code_rows` remembers during drawing which line each screen row belongs to, so a click finds its line also after wrapped lines and comments.
+- A comment belongs to a file, a line number and a side: `new` for added and unchanged lines with the number in the new version, `old` for removed lines with the number in the old one. It also keeps the text of the line and the revision of the diff, a full hash, a range as given, or empty for the uncommitted changes.
+- Comments are in `review.jsonl` in the folder `gitte` of the Git directory, one JSON object per line. Like the control channel this is per worktree, never visible in the working directory and never committed.
+- `gitte review --json` prints them, `gitte review clear` removes them. gitte does not track whether a comment is resolved: the agent reads, fixes and clears.
+- Comments are not sent to GitLab or GitHub. They are a note from the person to their agent, not a code review for the team.
+
+## Commands without an interface
+
+Every action of the interface also exists as a command, so that agents can work without a pane. Interface and commands call the same functions in `git.zig`, so the same rules and error sentences apply everywhere.
+
+The structure follows the `rex` CLI (checked on 2026-12-26 with Rex 1.0.1): commands grouped by reading and writing, per command a help with description, examples, usage and options, `--json` for machines. Ghostty was not installed on the machine and was not compared.
+
+- Without `--json` the output is text for people and not a stable format. With `--json` the field names are the interface, they match the structs in `git.zig`, `forge.zig` and `review.zig`. Whoever renames a field there changes the interface.
+- A failure ends with exit code 1. Without `--json`, `gitte: <sentence>` goes to stderr, with `--json`, `{"ok": false, "error": "<sentence>"}` goes to stdout.
+- Writing commands answer with `"ok": true` and what changed.
+- An argument that is not a command counts as a path for the interface. A folder named like a command therefore needs `./status`.
+
+## Controlling a running gitte
+
+`gitte reload` and `gitte select REVISION` act on every interface that is open for the same repository. `commit`, `push` and `pull` send `reload` by themselves afterwards.
+
+The channel consists of files in the folder `gitte` of the Git directory (`git rev-parse --absolute-git-dir`), so separate per worktree and never visible in the working directory:
+
+- The interface creates `<pid>.open` at startup and deletes the file when it ends.
+- A command writes `<pid>.draft` for every `.open` file and renames it to `<pid>.inbox`, so that the interface never reads half a message. The content is one line: `reload` or `select <hash>`.
+- The interface checks every 100 ms whether its `.inbox` exists, reads it, deletes it and runs the message. Deleting is the acknowledgement.
+- The command waits up to 1.5 seconds for it. If the file stays, the process is dead, and the command removes its files. `instances` in the answer only counts confirmed receivers.
+
+Files instead of a socket, because `git` stays the only foreign program, no port and no path outside the repository is needed, and the channel works without Rex. `select` resolves the revision to a hash before sending, the interface never gets free input.
 
 ## Diff
 
-`gitte` zeigt Diffs selbst an und ruft keinen Pager auf. `git.Repo.patch` liefert den Text: für eine Revision `git show --format= --diff-merges=first-parent`, damit auch ein Merge-Commit seine Änderungen zeigt, für einen Bereich `git diff`, für die offenen Änderungen `git diff HEAD` plus je unverfolgter Datei `git diff --no-index /dev/null <file>`.
+`gitte` shows diffs itself and calls no pager. `git.Repo.patch` returns the text: for a revision `git show --format= --diff-merges=first-parent`, so that a merge commit shows its changes too, for a range `git diff`, for the uncommitted changes `git diff HEAD` plus `git diff --no-index /dev/null <file>` per untracked file.
 
-Dieselbe Ansicht läuft auf drei Wegen:
+The same view runs in three ways:
 
-- ohne Rex im selben Terminal, über der Graph-Ansicht
-- in Rex als eigener Prozess `gitte show --here <revision>` in einem Floating Pane
-- ist stdout kein Terminal, gibt `gitte show` den Patch als Text aus
+- without Rex in the same terminal, over the graph view
+- in Rex as its own process `gitte show --here <revision>` in a floating pane
+- when stdout is not a terminal, `gitte show` prints the patch as text
 
-Die Ansicht folgt GitKraken: immer eine Datei, links alte und neue Zeilennummer, hinzugefügte Zeilen grün und entfernte rot hinterlegt. Ab 100 Spalten steht rechts eine Spalte mit Commit, Autor und der anklickbaren Dateiliste. Darunter entfällt sie, und ein Zähler wie `2/13` zeigt die Position. Unter 72 Spalten gibt es nur eine Zeilennummer, unter 34 keine. Rohe Git-Zeilen wie `index`, `---` oder `@@ -1,2 +1,3 @@` erscheinen nicht, weil sie nur versteht, wer Patches lesen kann.
+The view follows GitKraken: always one file, old and new line number on the left, added lines with a green and removed lines with a red background. From 100 columns on there is a column on the right with commit, author and the clickable file list. Below that it is dropped and a counter like `2/13` shows the position. Below 72 columns there is only one line number, below 34 none. Raw Git lines such as `index`, `---` or `@@ -1,2 +1,3 @@` do not appear, because only someone who can read patches understands them.
 
-Lange Zeilen werden umbrochen, nach einem Leerzeichen, wenn eines in der hinteren Hälfte der Zeile steht, sonst hart. Die Einrückung bleibt erhalten. Geblättert wird in logischen Zeilen, deshalb braucht die Ansicht keine vorberechnete Zeilentabelle.
+Long lines are wrapped, after a space when there is one in the back half of the line, otherwise hard. The indentation is kept. Scrolling moves by logical lines, so the view needs no precomputed line table.
 
-## Speicher
+## Memory
 
-Vier Arenen mit unterschiedlicher Lebensdauer:
+Five arenas with different lifetimes:
 
-- `data_arena`: alles aus `git`, wird bei jedem Neuladen geleert
-- `details_arena`: Details des gewählten Commits, wird bei jedem Wechsel geleert
-- `diff_arena`: der geöffnete Diff, wird beim Schließen geleert
-- `frame_arena`: Texte eines Bildes, wird zu Beginn jedes Zeichnens geleert
+- `data_arena`: everything from `git`, emptied on every reload
+- `filter_arena`: the commits a search matched, emptied when the search text changes
+- `details_arena`: details of the selected commit, emptied on every change
+- `diff_arena`: the open diff and its comments, emptied when it closes
+- `frame_arena`: texts of one frame, emptied at the start of every drawing
 
-libvaxis speichert in den Zellen nur Verweise auf den Text. Formatierter Text muss deshalb bis nach `render` leben, also in der `frame_arena` liegen und nicht auf dem Stack.
+libvaxis only stores references to the text in the cells. Formatted text therefore has to live until after `render`, so in the `frame_arena` and not on the stack.
 
-Die Details eines Commits lädt die Hauptschleife erst, wenn keine Eingaben mehr anstehen. So startet beim Halten einer Pfeiltaste nicht für jeden Zwischenschritt ein `git show`.
+The main loop only loads the details of a commit when no more input is waiting. So holding an arrow key does not start a `git show` for every step in between.

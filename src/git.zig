@@ -286,6 +286,25 @@ pub const Repo = struct {
         return self.act(arena, &.{ "git", "worktree", "add", "--quiet", "-b", branch, path });
     }
 
+    pub fn remoteUrl(self: Repo, arena: Allocator, branch: ?[]const u8) Error!?[]const u8 {
+        var name: []const u8 = "origin";
+        if (branch) |current| {
+            const key = try std.fmt.allocPrint(arena, "branch.{s}.remote", .{current});
+            if (try self.setting(arena, key)) |configured| name = configured;
+        }
+        const key = try std.fmt.allocPrint(arena, "remote.{s}.url", .{name});
+        return self.setting(arena, key);
+    }
+
+    pub fn setting(self: Repo, arena: Allocator, key: []const u8) Error!?[]const u8 {
+        const out = run(arena, self.io, self.root, &.{ "git", "config", "--get", key }) catch |err| switch (err) {
+            error.GitFailed => return null,
+            else => |e| return e,
+        };
+        const text = std.mem.trim(u8, out, "\r\n ");
+        return if (text.len == 0) null else text;
+    }
+
     pub fn onlyOnRemote(self: Repo, arena: Allocator, branch: []const u8) Error!bool {
         if (branch.len == 0 or branch[0] == '-') return false;
         const local = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{branch});

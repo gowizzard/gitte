@@ -4,6 +4,7 @@ const vaxis = @import("vaxis");
 const gitte = @import("gitte");
 const model = gitte.diff;
 const git = gitte.git;
+const review = gitte.review;
 const Theme = @import("theme.zig").Theme;
 const ui = @import("ui.zig");
 
@@ -26,6 +27,50 @@ pub const DiffView = struct {
     list_y: u16 = 0,
     list_first: usize = 0,
     list_rows: u16 = 0,
+
+    comments: []const review.Comment = &.{},
+    revision: []const u8 = "",
+    code_rows: [256]u32 = undefined,
+    code_row_count: u16 = 0,
+    code_y: u16 = 0,
+    code_width: u16 = 0,
+
+    pub const Place = struct { line: u32, side: review.Side };
+
+    pub fn place(self: *const DiffView, index: usize) ?Place {
+        const lines = self.currentLines();
+        if (index >= lines.len) return null;
+        const line = lines[index];
+        return switch (line.kind) {
+            .add, .context => .{ .line = line.new orelse return null, .side = .new },
+            .del => .{ .line = line.old orelse return null, .side = .old },
+            else => null,
+        };
+    }
+
+    pub fn lineAt(self: *const DiffView, col: u16, row: u16) ?usize {
+        if (col >= self.code_width or row < self.code_y) return null;
+        const offset = row - self.code_y;
+        if (offset >= self.code_row_count) return null;
+        const index = self.code_rows[offset];
+        if (self.place(index) == null) return null;
+        return index;
+    }
+
+    pub fn firstVisible(self: *const DiffView) ?usize {
+        const lines = self.currentLines();
+        var index = self.top;
+        while (index < lines.len) : (index += 1) {
+            if (self.place(index) != null) return index;
+        }
+        return null;
+    }
+
+    pub fn commentFor(self: *const DiffView, index: usize) ?review.Comment {
+        if (self.comments.len == 0 or self.file >= self.diff.files.len) return null;
+        const spot = self.place(index) orelse return null;
+        return review.find(self.comments, self.revision, self.diff.files[self.file].path, spot.line, spot.side);
+    }
 
     pub fn scroll(self: *DiffView, delta: i64) void {
         const lines = self.currentLines();
@@ -77,6 +122,7 @@ pub const DiffView = struct {
 
     pub fn draw(self: *DiffView, win: Window, theme: *const Theme, arena: Allocator) void {
         self.list_rows = 0;
+        self.code_row_count = 0;
         if (win.height < 2) return;
 
         const panel_width: u16 = if (win.width >= panel_threshold) std.math.clamp(win.width / 3, 36, 56) else 0;
@@ -135,10 +181,19 @@ pub const DiffView = struct {
         const digits: u16 = @max(3, countDigits(highest));
         const gutter: Gutter = if (body.width >= 72) .both else if (body.width >= 34) .single else .none;
 
+        self.code_y = 1;
+        self.code_width = win.width;
         var row: u16 = 0;
         var index = self.top;
         while (row < body.height and index < file.lines.len) : (index += 1) {
-            row += drawLine(body, row, file.lines[index], gutter, digits, theme, arena);
+            var used = drawLine(body, row, file.lines[index], gutter, digits, theme, arena);
+            if (self.commentFor(index)) |comment| used += drawComment(body, row + used, comment.text, theme);
+            var covered: u16 = 0;
+            while (covered < used and row + covered < self.code_rows.len) : (covered += 1) {
+                self.code_rows[row + covered] = @intCast(index);
+            }
+            row += used;
+            self.code_row_count = @min(row, @as(u16, @intCast(self.code_rows.len)));
         }
     }
 
@@ -270,6 +325,23 @@ fn drawLine(
     }
     _ = ui.put(win, gutter_width, row, 1, marker, .{ .fg = fg, .bg = bg, .bold = true });
     return @max(used, 1);
+}
+
+fn drawComment(win: Window, row: u16, text: []const u8, theme: *const Theme) u16 {
+    if (win.width < 12) return 0;
+    const bg = theme.selection(false);
+    const width = win.width - 6;
+    var rest = text;
+    var used: u16 = 0;
+    while (rest.len > 0 and row + used < win.height) : (used += 1) {
+        ui.fillRow(win, row + used, .{ .bg = bg });
+        _ = ui.put(win, 2, row + used, 2, if (used == 0) "╰" else " ", .{ .fg = theme.accent(), .bg = bg, .bold = true });
+        const len = ui.wrapEnd(win, rest, width);
+        if (len == 0) break;
+        _ = ui.put(win, 4, row + used, width, rest[0..len], .{ .fg = theme.accent(), .bg = bg });
+        rest = rest[len..];
+    }
+    return used;
 }
 
 fn putNumber(win: Window, col: u16, row: u16, digits: u16, number: ?u32, style: Style, arena: Allocator) void {

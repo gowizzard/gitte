@@ -35,6 +35,8 @@ Use `git` instead for history rewriting, tags, blame, cherry-picks, remotes and 
 | `gitte branches --json` | Worktrees, local branches and branches that exist only on the remote |
 | `gitte diff --json` | Changed files with added and deleted lines; without `--json` the patch |
 | `gitte diff REVISION` | The patch of a commit or a range such as `main..feature` |
+| `gitte remote --json` | Pipeline of the newest pushed commit (`passed`, `failed`, `running`, `canceled` or null) and the open merge or pull request with its `url` |
+| `gitte review --json` | The comments the person left on lines of a diff |
 
 Start with `gitte status --json`. It answers most questions in one call.
 
@@ -71,6 +73,20 @@ When a pull or merge stops, `gitte status --json` has `"merging": true` and list
 - `gitte show` shows the uncommitted changes, `gitte show REVISION` a commit or range. Inside Rex it opens a floating pane and returns at once. Use it when the person should look at what you changed.
 - `gitte select REVISION` makes every open gitte for this repository select that commit, so the person sees which one you mean.
 - An open gitte reloads by itself after `gitte commit`, `gitte push` and `gitte pull`. After changes made another way, run `gitte reload`.
+
+## Review comments
+
+The person can comment on single lines in the diff that `gitte show` opens. This is how they tell you what to change.
+
+1. Show your changes with `gitte show` and say that they can comment on lines.
+2. When they are done, read `gitte review --json`. Every comment has `file`, `line`, `side` (`new` for a line of the new version, `old` for a removed line), `code` with the text of that line, `text` with what the person wrote, and `revision` (empty for the uncommitted changes).
+3. Make the changes, then run `gitte review clear --json` so that handled comments do not come up again.
+
+Also read `gitte review --json` when the person says they left comments or notes in gitte.
+
+## After a push
+
+`gitte remote --json` tells you whether the pipeline for the pushed commit passed. A pipeline needs a moment to start, so `"pipeline": null` right after a push means "not there yet"; ask again instead of reporting that there is none. If the command fails, the service or the login is not available: say so once and go on, do not fall back to `gh` or `glab` unless the person uses them.
 
 ## Typical flow
 

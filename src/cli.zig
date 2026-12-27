@@ -3,9 +3,11 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const gitte = @import("gitte");
 const git = gitte.git;
+const forge = gitte.forge;
+const review = gitte.review;
 const control = @import("control.zig");
 
-pub const Command = enum { status, log, branches, diff, commit, push, pull, @"switch", merge, delete, discard, abort, stash, fetch, reload, select, revert, worktree };
+pub const Command = enum { status, log, branches, diff, commit, push, pull, @"switch", merge, delete, discard, abort, stash, fetch, reload, select, revert, worktree, remote, review };
 
 const Options = struct {
     path: []const u8 = ".",
@@ -248,6 +250,44 @@ fn help(command: Command) []const u8 {
         \\  -m, --message NAME  name the stash
         \\
         ++ global_options,
+        .remote =>
+        \\Print the state of the pipeline for the newest commit of the current
+        \\branch and its open merge or pull request. gitte asks the HTTP API of
+        \\GitLab or GitHub on the host of the remote. It signs in with the login
+        \\git has stored for that host, or with GITHUB_TOKEN or GITLAB_TOKEN. A
+        \\host other than github.com counts as GitLab; set
+        \\`git config gitte.forge github` for GitHub Enterprise, or `none` to
+        \\turn this off.
+        \\
+        \\Examples:
+        \\  gitte remote
+        \\  gitte remote --json
+        \\
+        \\Usage:
+        \\  gitte remote [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .review =>
+        \\Print the comments a person left on lines of a diff in gitte, each with
+        \\its file, line number and the line itself. side is "new" for a line of
+        \\the new version and "old" for a removed line. revision is empty for the
+        \\uncommitted changes. clear removes all comments once they are dealt
+        \\with.
+        \\
+        \\Examples:
+        \\  gitte review
+        \\  gitte review --json
+        \\  gitte review clear
+        \\
+        \\Usage:
+        \\  gitte review [options]
+        \\  gitte review clear [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
         .revert =>
         \\Undo one commit with a new commit that takes its changes back. Nothing
         \\is removed from the history, so this is safe for pushed commits. If
@@ -408,6 +448,8 @@ pub fn run(init: std.process.Init, command: Command, args: []const [:0]const u8)
         .abort => try abort(context),
         .reload => try reload(context),
         .select => try select(context),
+        .remote => try remote(context),
+        .review => try reviewCommand(context),
         .revert => try revert(context),
         .worktree => try worktreeCommand(context),
     }
@@ -458,7 +500,7 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
 
 fn takesNames(command: Command) bool {
     return switch (command) {
-        .commit, .discard, .@"switch", .merge, .delete, .stash, .worktree => true,
+        .commit, .discard, .@"switch", .merge, .delete, .stash, .worktree, .review => true,
         else => false,
     };
 }
@@ -540,6 +582,73 @@ fn search(context: Context, query: []const u8) ![]git.Commit {
         if (git.matches(entry, query)) try found.append(arena, entry);
     }
     return found.items;
+}
+
+fn reviewCommand(context: Context) !void {
+    const arena = context.arena;
+    const words = context.options.paths;
+    const git_dir = try context.repo.gitDir(arena);
+    const comments = try review.load(arena, context.io, git_dir);
+    if (words.len == 1 and std.mem.eql(u8, words[0], "clear")) {
+        review.save(arena, context.io, git_dir, &.{}) catch context.fail("the comments could not be removed", .{});
+        const text = try std.fmt.allocPrint(arena, "cleared {d} {s}\n", .{ comments.len, if (comments.len == 1) "comment" else "comments" });
+        return context.emit(.{ .ok = true, .cleared = comments.len }, text);
+    }
+    if (words.len != 0) context.fail("see gitte review --help", .{});
+    try context.emit(.{ .comments = comments }, if (comments.len == 0) "no comments\n" else try review.describe(arena, comments));
+}
+
+fn remote(context: Context) !void {
+    const arena = context.arena;
+    const current = try context.current();
+    const branch = current.branch orelse context.fail("no branch is checked out", .{});
+    const url = try context.repo.remoteUrl(arena, branch) orelse context.fail("this repository has no remote", .{});
+    const forced = forgeSetting(try context.repo.setting(arena, "gitte.forge")) catch context.fail("the remote status is turned off with gitte.forge", .{});
+    const found = forge.load(arena, context.io, .{
+        .root = context.repo.root,
+        .env = context.repo.env,
+        .remote_url = url,
+        .forced = forced,
+        .branch = branch,
+        .head = if (current.status.upstream and current.status.ahead == 0) current.head else "",
+    }) catch |err| switch (err) {
+        error.NoRemote => context.fail("the remote is not on GitLab or GitHub over HTTPS or SSH", .{}),
+        error.NotReachable => context.fail("the host of the remote did not answer", .{}),
+        error.NoLogin => context.fail("the host asks for a login and git has none stored for it over HTTPS; set GITLAB_TOKEN or GITHUB_TOKEN, see gitte remote --help", .{}),
+        error.LoginRefused => context.fail("the host did not accept the login git has stored for it; it needs a token that may read the API", .{}),
+        error.NotFound => context.fail("the host does not know this project, or the stored login may not read it", .{}),
+        else => |e| return e,
+    };
+
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(arena, "branch    {s}\n", .{branch});
+    if (found.pipeline != .none) {
+        try text.print(arena, "pipeline  {s}\n", .{found.pipelineText()});
+    } else if (current.status.ahead > 0 or !current.status.upstream) {
+        try text.appendSlice(arena, "pipeline  none yet, the newest commit is not pushed\n");
+    } else {
+        try text.appendSlice(arena, "pipeline  none\n");
+    }
+    if (found.request) |request| {
+        try text.print(arena, "request   {s}{d} {s}{s}\n          {s}\n", .{
+            found.sign(), request.number, request.title, if (request.draft) " (draft)" else "", request.url,
+        });
+    } else {
+        try text.print(arena, "request   no open {s}\n", .{found.requestName()});
+    }
+    try context.emit(.{
+        .branch = branch,
+        .host = found.host,
+        .kind = found.kind,
+        .pipeline = if (found.pipeline == .none) null else @as(?forge.Pipeline, found.pipeline),
+        .request = found.request,
+    }, text.items);
+}
+
+pub fn forgeSetting(value_text: ?[]const u8) error{Off}!?forge.Kind {
+    const text = value_text orelse return null;
+    if (std.ascii.eqlIgnoreCase(text, "none") or std.ascii.eqlIgnoreCase(text, "off")) return error.Off;
+    return std.meta.stringToEnum(forge.Kind, text);
 }
 
 fn revert(context: Context) !void {

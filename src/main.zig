@@ -28,6 +28,8 @@ const usage =
     \\  log            print the newest commits
     \\  branches       print worktrees and branches
     \\  diff           print changes as a patch
+    \\  remote         print the pipeline and the merge or pull request of the branch
+    \\  review         print the comments a person left on a diff, or clear them
     \\
     \\Write:
     \\  commit         commit all uncommitted changes

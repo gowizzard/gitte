@@ -6,11 +6,14 @@ const vaxis = @import("vaxis");
 const gitte = @import("gitte");
 const git = gitte.git;
 const graph = gitte.graph;
+const forge = gitte.forge;
+const review = gitte.review;
 const Rex = @import("rex.zig").Rex;
 const Theme = @import("theme.zig").Theme;
 const DiffView = @import("diff_view.zig").DiffView;
 const ui = @import("ui.zig");
 const control = @import("control.zig");
+const cliForge = @import("cli.zig").forgeSetting;
 const put = ui.put;
 const fit = ui.fit;
 const tailFit = ui.tailFit;
@@ -34,6 +37,40 @@ const Event = union(enum) {
     color_report: Color.Report,
     control,
     refresh,
+    remote,
+};
+
+const RemoteQuery = struct {
+    serial: u32 = 0,
+    pushed: bool = false,
+    forced: ?forge.Kind = null,
+    url_buf: [512]u8 = undefined,
+    url_len: usize = 0,
+    branch_buf: [256]u8 = undefined,
+    branch_len: usize = 0,
+    head_buf: [64]u8 = undefined,
+    head_len: usize = 0,
+};
+
+const RemoteInfo = struct {
+    serial: u32 = 0,
+    loaded: bool = false,
+    kind: forge.Kind = .github,
+    pipeline: forge.Pipeline = .none,
+    number: u32 = 0,
+    draft: bool = false,
+    title_buf: [160]u8 = undefined,
+    title_len: usize = 0,
+    url_buf: [400]u8 = undefined,
+    url_len: usize = 0,
+
+    fn sign(self: *const RemoteInfo) []const u8 {
+        return if (self.kind == .gitlab) "!" else "#";
+    }
+
+    fn noun(self: *const RemoteInfo) []const u8 {
+        return if (self.kind == .gitlab) "merge request" else "pull request";
+    }
 };
 
 const Focus = enum { sidebar, graph, files };
@@ -60,6 +97,9 @@ const Action = enum {
     cancel,
     push,
     pull,
+    copy_link,
+    comment,
+    copy_comments,
     more,
     search,
     clear_search,
@@ -87,11 +127,11 @@ const Input = struct {
 
     fresh: bool = false,
 
-    const Kind = enum { commit, branch, discard, merge, abort, amend, stash, merge_branch, delete_branch, drop_stash, search, revert, worktree, remove_worktree };
+    const Kind = enum { commit, branch, discard, merge, abort, amend, stash, merge_branch, delete_branch, drop_stash, search, revert, worktree, remove_worktree, comment };
 
     fn asks(self: *const Input) bool {
         return switch (self.kind) {
-            .commit, .branch, .amend, .stash, .search, .worktree => true,
+            .commit, .branch, .amend, .stash, .search, .worktree, .comment => true,
             else => false,
         };
     }
@@ -120,6 +160,7 @@ const Input = struct {
             .revert => "undo",
             .worktree => "create",
             .remove_worktree => "remove",
+            .comment => "save",
         };
     }
 
@@ -217,6 +258,15 @@ pub const App = struct {
     filter_buf: [120]u8 = undefined,
     filter_len: usize = 0,
     menu: ?usize = null,
+    remote_lock: Io.Mutex = .init,
+    remote_wake: Io.Event = .unset,
+    remote_query: RemoteQuery = .{},
+    remote_inbox: RemoteInfo = .{},
+    remote_info: RemoteInfo = .{},
+    remote_key: u64 = 0,
+    remote_pushed: bool = false,
+    comment_index: usize = 0,
+    comment_target: ?usize = null,
     worktrees: []const git.Worktree = &.{},
     branches: []const git.Branch = &.{},
     remotes: []const git.Branch = &.{},
@@ -328,6 +378,11 @@ pub const App = struct {
             fetcher = self.io.concurrent(App.fetchInBackground, .{ self.repo, @as(*anyopaque, self) }) catch null;
         }
         defer if (fetcher) |*task| task.cancel(self.io);
+        var remote_task: ?std.Io.Future(void) = null;
+        if (self.start == .browse) {
+            remote_task = self.io.concurrent(App.remoteInBackground, .{@as(*anyopaque, self)}) catch null;
+        }
+        defer if (remote_task) |*task| task.cancel(self.io);
         defer {
             if (watcher) |*task| task.cancel(self.io);
             if (control_dir.len > 0) {
@@ -364,6 +419,110 @@ pub const App = struct {
         if (!outcome.ok) return;
         const self: *App = @ptrCast(@alignCast(context));
         _ = self.loop.tryPostEvent(.refresh) catch {};
+    }
+
+    fn remoteInBackground(context: *anyopaque) void {
+        const self: *App = @ptrCast(@alignCast(context));
+        var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        while (true) {
+            self.remote_wake.wait(self.io) catch return;
+            self.remote_wake.reset();
+            var tries: u8 = 0;
+            while (true) : (tries += 1) {
+                _ = arena_state.reset(.retain_capacity);
+                self.remote_lock.lockUncancelable(self.io);
+                const query = self.remote_query;
+                self.remote_lock.unlock(self.io);
+
+                var info: RemoteInfo = .{ .serial = query.serial };
+                if (query.url_len > 0) {
+                    if (forge.load(arena_state.allocator(), self.io, .{
+                        .root = self.repo.root,
+                        .env = self.env,
+                        .remote_url = query.url_buf[0..query.url_len],
+                        .forced = query.forced,
+                        .branch = query.branch_buf[0..query.branch_len],
+                        .head = query.head_buf[0..query.head_len],
+                    })) |status| {
+                        info.loaded = true;
+                        info.kind = status.kind;
+                        info.pipeline = status.pipeline;
+                        if (status.request) |request| {
+                            info.number = request.number;
+                            info.draft = request.draft;
+                            info.title_len = @min(request.title.len, info.title_buf.len);
+                            @memcpy(info.title_buf[0..info.title_len], request.title[0..info.title_len]);
+                            if (request.url.len <= info.url_buf.len) {
+                                info.url_len = request.url.len;
+                                @memcpy(info.url_buf[0..info.url_len], request.url);
+                            }
+                        }
+                    } else |err| switch (err) {
+                        error.Canceled => return,
+                        else => {},
+                    }
+                }
+                self.remote_lock.lockUncancelable(self.io);
+                self.remote_inbox = info;
+                self.remote_lock.unlock(self.io);
+                _ = self.loop.tryPostEvent(.remote) catch {};
+
+                const waiting = info.pipeline == .none and query.pushed and query.head_len > 0 and tries < 5;
+                const running = info.pipeline == .running and tries < 90;
+                if (!info.loaded or !(waiting or running)) break;
+                self.remote_wake.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => continue,
+                    error.Canceled => return,
+                };
+                break;
+            }
+        }
+    }
+
+    fn askRemote(self: *App) void {
+        if (self.start != .browse) return;
+        const arena = self.frame_arena.allocator();
+        var query: RemoteQuery = .{ .pushed = self.remote_pushed };
+        var hasher = std.hash.Wyhash.init(0);
+        if (self.currentWorktree()) |current| ask: {
+            const branch = current.branch orelse break :ask;
+            const forced = cliForge(self.repo.setting(arena, "gitte.forge") catch null) catch break :ask;
+            const url = (self.repo.remoteUrl(arena, branch) catch null) orelse break :ask;
+            if (url.len > query.url_buf.len or branch.len > query.branch_buf.len) break :ask;
+            query.forced = forced;
+            query.url_len = url.len;
+            @memcpy(query.url_buf[0..url.len], url);
+            query.branch_len = branch.len;
+            @memcpy(query.branch_buf[0..branch.len], branch);
+            if (current.status.upstream and current.status.ahead == 0 and current.head.len <= query.head_buf.len) {
+                query.head_len = current.head.len;
+                @memcpy(query.head_buf[0..current.head.len], current.head);
+            }
+            hasher.update(url);
+            hasher.update(branch);
+            hasher.update(query.head_buf[0..query.head_len]);
+            hasher.update(if (current.status.upstream) "u" else "-");
+        }
+        const key = hasher.final() | 1;
+        if (key == self.remote_key and !self.remote_pushed) return;
+        if (key != self.remote_key) self.remote_info = .{};
+        self.remote_key = key;
+        self.remote_pushed = false;
+
+        self.remote_lock.lockUncancelable(self.io);
+        query.serial = self.remote_query.serial +% 1;
+        self.remote_query = query;
+        self.remote_lock.unlock(self.io);
+        self.remote_wake.set(self.io);
+    }
+
+    fn takeRemote(self: *App) void {
+        self.remote_lock.lockUncancelable(self.io);
+        const info = self.remote_inbox;
+        const serial = self.remote_query.serial;
+        self.remote_lock.unlock(self.io);
+        if (info.serial == serial and (info.loaded or !self.remote_info.loaded)) self.remote_info = info;
     }
 
     fn wake(context: *anyopaque) void {
@@ -458,6 +617,7 @@ pub const App = struct {
             if (self.findCommit(hash)) |index| self.selected = index;
         }
         self.side_selected = @min(self.side_selected, self.sideCount() -| 1);
+        self.askRemote();
     }
 
     fn filter(self: *const App) []const u8 {
@@ -634,6 +794,13 @@ pub const App = struct {
                 .stash => list.append(arena, .{ .key = "y", .label = "copy the commit id", .action = .copy }) catch return &.{},
                 .changes => list.append(arena, .{ .key = "n", .label = "new branch", .action = .new_branch }) catch return &.{},
             };
+        }
+        if (self.remote_info.url_len > 0) {
+            const info = &self.remote_info;
+            const label = std.fmt.allocPrint(arena, "copy the link to {s} {s}{d}: {s}", .{
+                info.noun(), info.sign(), info.number, info.title_buf[0..info.title_len],
+            }) catch return &.{};
+            list.append(arena, .{ .key = "Y", .label = label, .action = .copy_link }) catch return &.{};
         }
         list.append(arena, .{ .key = "r", .label = "fetch from the remote", .action = .reload }) catch return &.{};
         if (self.layout.compact) list.append(arena, .{ .key = "q", .label = "quit", .action = .quit }) catch return &.{};
@@ -874,6 +1041,7 @@ pub const App = struct {
             .mouse => |mouse| try self.handleMouse(mouse),
             .control => try self.handleControl(),
             .refresh => if (self.input == null and self.diff_view == null) try self.reload(),
+            .remote => self.takeRemote(),
         }
     }
 
@@ -931,6 +1099,8 @@ pub const App = struct {
         if (self.diff_view) |*view| {
             if (key.matches('c', .{ .ctrl = true })) return self.perform(.quit);
             if (key.matches('q', .{}) or key.matches(Key.escape, .{})) return self.perform(.close_diff);
+            if (key.matches('c', .{})) return self.perform(.comment);
+            if (key.matches('y', .{})) return self.perform(.copy_comments);
             view.handleKey(key);
             return;
         }
@@ -945,6 +1115,8 @@ pub const App = struct {
             try self.perform(.search);
         } else if (key.matches('y', .{})) {
             try self.perform(.copy);
+        } else if (key.matches('Y', .{}) or key.matches('y', .{ .shift = true })) {
+            try self.perform(.copy_link);
         } else if (key.matches('v', .{})) {
             try self.perform(.revert);
         } else if (key.matches('w', .{})) {
@@ -1008,6 +1180,13 @@ pub const App = struct {
             },
             .clear_search => try self.setFilter(""),
             .copy => self.copySelection(),
+            .copy_link => {
+                const info = &self.remote_info;
+                if (info.url_len == 0) return;
+                self.vx.copyToSystemClipboard(self.tty.writer(), .{ .text = info.url_buf[0..info.url_len] }, null) catch
+                    return self.setMessage("the terminal did not take the copy", .{});
+                self.setMessage("copied the link to {s}{d}", .{ info.sign(), info.number });
+            },
             .revert => {
                 const commit = self.selectedCommit() orelse return;
                 if (commit.kind != .commit) return self.setMessage("select a commit first", .{});
@@ -1228,6 +1407,26 @@ pub const App = struct {
                         self.busy("deleting…");
                         return self.finish(try self.repo.stashDrop(self.frame_arena.allocator(), input.subject()), "stash deleted");
                     },
+                    .comment => {
+                        const view = if (self.diff_view) |*value| value else return;
+                        const spot = view.place(self.comment_index) orelse return;
+                        const arena = self.diff_arena.allocator();
+                        const file = view.diff.files[view.file];
+                        const git_dir = try self.repo.gitDir(arena);
+                        const next = try review.set(arena, try review.load(arena, self.io, git_dir), .{
+                            .revision = view.revision,
+                            .file = file.path,
+                            .line = spot.line,
+                            .side = spot.side,
+                            .code = file.lines[self.comment_index].text,
+                            .text = try arena.dupe(u8, text),
+                        });
+                        self.input = null;
+                        review.save(arena, self.io, git_dir, next) catch return self.setError("the comment could not be saved");
+                        view.comments = next;
+                        self.setMessage("{s}", .{if (text.len == 0) "comment removed" else "comment saved for your agent"});
+                        return;
+                    },
                     .search => {
                         self.input = null;
                         if (self.filter().len > 0 and self.commits.len == 0) {
@@ -1298,6 +1497,7 @@ pub const App = struct {
                 const upstream = current.status.upstream;
                 self.busy("pushing…");
                 const outcome = try self.repo.push(self.frame_arena.allocator(), name_buf[0..branch.len], upstream);
+                self.remote_pushed = outcome.ok;
                 try self.finish(outcome, "pushed");
             },
             .pull => {
@@ -1317,6 +1517,25 @@ pub const App = struct {
                 self.diff_view = null;
                 _ = self.diff_arena.reset(.retain_capacity);
                 if (self.start == .diff) self.quit = true;
+            },
+            .comment => {
+                const view = if (self.diff_view) |*value| value else return;
+                const index = self.comment_target orelse view.firstVisible() orelse
+                    return self.setMessage("there is no line to comment on here", .{});
+                self.comment_target = null;
+                self.comment_index = index;
+                self.message_len = 0;
+                var input: Input = .{ .kind = .comment };
+                if (view.commentFor(index)) |existing| input.append(existing.text[0..@min(existing.text.len, input.buf.len)]);
+                self.input = input;
+            },
+            .copy_comments => {
+                const view = if (self.diff_view) |*value| value else return;
+                if (view.comments.len == 0) return self.setMessage("there are no comments yet", .{});
+                const text = try review.describe(self.frame_arena.allocator(), view.comments);
+                self.vx.copyToSystemClipboard(self.tty.writer(), .{ .text = text }, null) catch
+                    return self.setMessage("the terminal did not take the copy", .{});
+                self.setMessage("copied {d} {s}", .{ view.comments.len, if (view.comments.len == 1) "comment" else "comments" });
             },
             .next_file => if (self.diff_view) |*view| view.nextFile(),
             .previous_file => if (self.diff_view) |*view| view.previousFile(),
@@ -1408,7 +1627,21 @@ pub const App = struct {
         if (target) |revision| {
             if (!git.isRange(revision)) info = self.repo.details(arena, revision) catch null;
         }
-        self.diff_view = .{ .diff = try gitte.diff.parse(arena, bytes), .title = title, .info = info };
+        var revision: []const u8 = "";
+        if (target) |given| {
+            revision = if (git.isRange(given)) given else (self.repo.resolve(arena, given) catch null) orelse given;
+        }
+        const comments: []const review.Comment = if (self.repo.gitDir(arena)) |git_dir|
+            try review.load(arena, self.io, git_dir)
+        else |_|
+            &.{};
+        self.diff_view = .{
+            .diff = try gitte.diff.parse(arena, bytes),
+            .title = title,
+            .info = info,
+            .comments = comments,
+            .revision = revision,
+        };
         if (self.diff_view) |*view| view.selectFile(file);
     }
 
@@ -1450,7 +1683,13 @@ pub const App = struct {
                 .wheel_up => view.scroll(-wheel_step),
                 .wheel_down => view.scroll(wheel_step),
                 .left => if (mouse.type == .press) {
-                    if (row < self.layout.footer_row) return view.handleClick(col, row);
+                    if (row < self.layout.footer_row) {
+                        if (view.lineAt(col, row)) |index| {
+                            self.comment_target = index;
+                            return self.perform(.comment);
+                        }
+                        return view.handleClick(col, row);
+                    }
                     if (self.hitAt(col, row)) |action| return self.perform(action);
                 },
                 else => {},
@@ -1534,6 +1773,7 @@ pub const App = struct {
         if (self.diff_view) |*view| {
             view.draw(win.child(.{ .height = self.layout.body_top + self.layout.body_height }), &self.theme, self.frame_arena.allocator());
             self.drawFooter(win);
+            self.drawInput(win);
             return;
         }
         self.drawHeader(win);
@@ -1614,7 +1854,7 @@ pub const App = struct {
         const left_out: u32 = if (self.merge.active) 0 else @intCast(@min(self.skipped.items.len, count));
 
         const body: []const u8 = switch (input.kind) {
-            .commit, .branch, .amend, .stash, .search, .worktree => input.text(),
+            .commit, .branch, .amend, .stash, .search, .worktree, .comment => input.text(),
             .revert => std.fmt.allocPrint(arena, "A new commit takes back \"{s}\". Nothing is deleted from the history.", .{input.text()}) catch return,
             .remove_worktree => if (input.len > 0)
                 std.fmt.allocPrint(arena, "The folder {s} is removed from disk. The branch {s} stays.", .{ std.fs.path.basename(input.subject()), input.text() }) catch return
@@ -1708,6 +1948,13 @@ pub const App = struct {
             else
                 " New worktree ",
             .remove_worktree => " Remove worktree ",
+            .comment => title: {
+                const view = if (self.diff_view) |*value| value else break :title " Comment ";
+                const spot = view.place(self.comment_index) orelse break :title " Comment ";
+                const name = std.fs.path.basename(view.diff.files[view.file].path);
+                if (inner < 34) break :title std.fmt.allocPrint(arena, " {s}:{d} ", .{ fit(arena, sheet, name, inner -| 8), spot.line }) catch return;
+                break :title std.fmt.allocPrint(arena, " Comment on {s}:{d} ", .{ fit(arena, sheet, name, inner -| 20), spot.line }) catch return;
+            },
         };
         const title_end = put(sheet, 2, 0, inner, title, .{ .fg = tone, .bg = bg, .bold = true });
         const summary_x = width -| (2 + summary_width);
@@ -1724,6 +1971,7 @@ pub const App = struct {
                 .branch => "Name, for example fix/login",
                 .stash => "Name, optional",
                 .search => "Message, author, branch or commit id",
+                .comment => "What should change here?",
                 .worktree => "Branch, for example fix/login",
                 else => "What did you change?",
             };
@@ -1868,6 +2116,7 @@ pub const App = struct {
             const text = std.fmt.allocPrint(arena, "↓{d}", .{status.behind}) catch return;
             col = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.warning(), .bg = bg });
         }
+        col = self.drawRemote(bar, col, limit, bg);
         if (self.merge.active) {
             const text = if (self.merge.conflicts.len > 0)
                 std.fmt.allocPrint(arena, "● merging, conflicts in {d} {s}", .{
@@ -1901,22 +2150,34 @@ pub const App = struct {
             return list;
         }
         if (self.menu != null) return &.{};
-        if (self.diff_view != null) {
-            if (tiny) return &.{
-                .{ .label = "‹ file", .action = .previous_file },
-                .{ .label = "file ›", .action = .next_file },
-                .{ .label = "close", .action = .close_diff },
-            };
-            if (compact) return &.{
-                .{ .label = "‹ previous file", .action = .previous_file },
-                .{ .label = "next file ›", .action = .next_file },
-                .{ .label = "close", .action = .close_diff },
-            };
-            return &.{
+        if (self.diff_view) |*view| {
+            const arena = self.frame_arena.allocator();
+            const total = view.comments.len;
+            var list: std.ArrayList(Hint) = .empty;
+            if (compact) {
+                list.appendSlice(arena, &.{
+                    .{ .label = if (tiny) "‹ file" else "‹ previous file", .action = .previous_file },
+                    .{ .label = if (tiny) "file ›" else "next file ›", .action = .next_file },
+                }) catch return &.{};
+                if (total > 0) list.append(arena, .{
+                    .label = if (width < 60) "copy" else "copy comments",
+                    .action = .copy_comments,
+                }) catch return &.{};
+                list.append(arena, .{ .label = "close", .action = .close_diff }) catch return &.{};
+                return list.items;
+            }
+            list.appendSlice(arena, &.{
                 .{ .key = "↑ ↓", .label = "scroll" },
                 .{ .key = "← →", .label = "previous and next file" },
-                .{ .key = "q", .label = "close", .action = .close_diff },
-            };
+                .{ .key = "c", .label = "comment", .action = .comment },
+            }) catch return &.{};
+            if (total > 0) list.append(arena, .{
+                .key = "y",
+                .label = std.fmt.allocPrint(arena, "copy {d} {s}", .{ total, if (total == 1) "comment" else "comments" }) catch return &.{},
+                .action = .copy_comments,
+            }) catch return &.{};
+            list.append(arena, .{ .key = "q", .label = "close", .action = .close_diff }) catch return &.{};
+            return list.items;
         }
 
         const arena = self.frame_arena.allocator();
@@ -2393,6 +2654,45 @@ pub const App = struct {
                 .style = .{ .fg = .{ .rgb = self.theme.lane(@intCast(lane)) }, .bg = bg },
             });
         }
+    }
+
+    fn drawRemote(self: *App, bar: Window, start: u16, limit: u16, bg: Color) u16 {
+        const info = &self.remote_info;
+        if (!info.loaded or (info.pipeline == .none and info.url_len == 0)) return start;
+        const arena = self.frame_arena.allocator();
+        const wide = !self.layout.compact;
+        var col = start;
+        const first = col + 1;
+        if (info.pipeline != .none) {
+            const mark: []const u8 = switch (info.pipeline) {
+                .passed => "✓",
+                .failed => "✕",
+                .canceled => "⊘",
+                else => "↻",
+            };
+            const tone: Color = switch (info.pipeline) {
+                .passed => self.theme.positive(),
+                .failed => self.theme.negative(),
+                .running => self.theme.warning(),
+                else => self.theme.muted(),
+            };
+            const word: []const u8 = switch (info.pipeline) {
+                .passed => "passed",
+                .failed => "failed",
+                .canceled => "canceled",
+                else => "running",
+            };
+            const text = if (wide) std.fmt.allocPrint(arena, "{s} {s}", .{ mark, word }) catch return col else mark;
+            if (col + 2 + bar.gwidth(text) > limit) return col;
+            col = put(bar, col + 2, 0, limit, text, .{ .fg = tone, .bg = bg, .bold = info.pipeline == .failed });
+        }
+        if (info.url_len > 0) {
+            const text = std.fmt.allocPrint(arena, "{s}{d}", .{ info.sign(), info.number }) catch return col;
+            if (col + 2 + bar.gwidth(text) > limit) return col;
+            col = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.accent(), .bg = bg });
+            self.addHit(first, col + 1, 0, .copy_link);
+        }
+        return col;
     }
 
     fn drawCard(self: *App, win: Window, origin_x: u16, origin_y: u16) void {

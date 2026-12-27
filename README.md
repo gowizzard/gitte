@@ -115,6 +115,15 @@ The footer only shows what you need all the time. Everything else is behind `mor
 - **Worktrees:** The folder is created next to the repository and named after it and the branch, for example `shop-fix-login`. A name that is not a branch yet becomes a new branch. Removing a worktree keeps its branch and is refused while the folder has uncommitted changes.
 - **Copy** uses the terminal's clipboard (OSC 52). In a terminal without it nothing is copied.
 
+### Pipeline and merge request
+
+For a repository on GitLab or GitHub the header shows, next to the branch, whether the pipeline of your newest pushed commit passed (`✓`), failed (`✕`) or still runs (`↻`), and the number of the open merge or pull request. `Y`, a click on the number or the entry under `more` copies its link.
+
+Gitte asks the service directly and needs neither `glab` nor `gh`. It signs in with the login Git has stored for the host, or with `GITHUB_TOKEN` or `GITLAB_TOKEN`. When neither works, the header simply shows nothing, and `gitte remote` tells you why.
+
+> [!NOTE]
+> A host other than github.com counts as GitLab. For GitHub Enterprise set `git config gitte.forge github`, and `git config gitte.forge none` turns the status off. For a GitLab other than gitlab.com, `GITLAB_TOKEN` is only used when `GITLAB_HOST` names that host.
+
 ### Mouse, touch and small terminals
 
 Click to select, the mouse wheel scrolls, the hints in the footer are buttons, and clicking a file opens its diff.
@@ -135,6 +144,8 @@ gitte show [REVISION] [-C PATH]
 
 > [!TIP]
 > In a Rex pane the command opens the changes in a floating pane in the same window and returns immediately, so an agent can show you what it changed. Another call replaces the previous floating pane.
+
+In the diff, click or tap a line to leave a comment on it, or press `c` for the first line on screen. The comment stays under its line; the same again edits it, and saving it empty removes it. Your agent reads the comments with `gitte review`, and `y` copies them all if you would rather paste them.
 
 For an unknown revision the command exits with code 1 without opening anything. Outside Rex it shows the changes in the same terminal, and prints the patch as text when the output is redirected.
 
@@ -178,6 +189,8 @@ Use `gitte` for Git work: `gitte status --json`, `gitte diff --json`, `gitte com
 | `gitte log [-n N] [--search TEXT]` | The latest commits of all branches, 20 without `-n`; with `--search` only those with `TEXT` in the message, author or a branch name |
 | `gitte branches` | Worktrees, branches and branches that exist only on the remote |
 | `gitte diff [REVISION]` | Changes as a patch, with `--json` as a list of files |
+| `gitte remote` | Pipeline of the newest pushed commit and the open merge or pull request of the branch |
+| `gitte review`, `gitte review clear` | The comments you left on lines of a diff, and removing them once they are dealt with |
 | `gitte commit -m MESSAGE [PATH...]` | Commit all uncommitted changes, with `PATH` only these files |
 | `gitte push` | Push the current branch |
 | `gitte pull [--merge]` | Pull, with `--merge` even when both sides have new commits |
@@ -212,9 +225,13 @@ gitte commit -m "fix: round totals to cents" --json
 
 An open `gitte` reloads on its own after `gitte commit`, `gitte push` and `gitte pull`. With `gitte select` an agent can show you in the graph which commit it means.
 
+The way back works too: the agent shows you its changes with `gitte show`, you comment on the lines you want changed, and it picks the comments up with `gitte review --json`.
+
 ## Limitations
 
 - Left out on purpose: rebase with reordering, cherry-pick, creating tags, bisect, submodules and committing single lines of a file.
+- The search covers messages, authors, branch names and commit ids, not the contents of files.
+- Review comments stay on your machine. They are not posted to GitLab or GitHub.
 - Gitte does not watch the working directory. After changes made outside of it, `r` reloads.
 - Gitte loads the latest 3000 commits across all branches. A branch whose tip is older can be selected in the branch list but not jumped to.
 - The colors follow the background color the terminal reports. If it reports none, Gitte assumes a dark theme.
