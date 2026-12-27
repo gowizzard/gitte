@@ -18,6 +18,24 @@
 
 Verified on 2026-12-27 with the release `v0.1.0`: the workflow ran, the formula is in the tap, and `brew install gowizzard/tap/gitte` was confirmed on macOS ARM64. Not verified: installation on macOS x86_64 and on Linux.
 
+## Homebrew rules
+
+The tap follows what Homebrew documents and checks, not our own taste. Before changing `scripts/formula.sh` or the tap, run Homebrew's own checks against the tap and fix what they report:
+
+```sh
+brew style gowizzard/tap
+brew audit --strict --online --formula gowizzard/tap/gitte
+brew livecheck --formula gowizzard/tap/gitte
+```
+
+- The formula has no `version` line. Homebrew reads the version from the archive name, and `brew audit` reports an explicit one as redundant.
+- No `livecheck` block: the default strategy finds the newest tag by itself, and Homebrew says to leave the block out in that case.
+- The formula keeps a `test do` block, the archives are verified with `sha256`, and the layout is `Formula/gitte.rb` in a repository named `homebrew-tap`, as `brew tap-new` creates it.
+- A version update in the tap is committed as `gitte <version>`, the format Homebrew asks for.
+- Homebrew's documentation describes a formula as built from source and a cask as the package type for prebuilt binaries, but it gives no rule for third-party taps. gitte stays a formula: that is what `brew install gowizzard/tap/gitte` on macOS and Linux has been verified with.
+
+Checked on 2026-12-27 with Homebrew 7.0.22 against the formula of `v0.3.2`: `brew style` and `brew livecheck` were clean, `brew audit` reported only the redundant `version`, which is removed since. Not verified: the audit of a formula written without that line, the next release is the first one.
+
 ## Workflow rules
 
 - Actions are pinned to a full commit ID with the version as a comment behind it. Dependabot (`.github/dependabot.yml`) keeps both up to date, so do not replace a pin by a tag.

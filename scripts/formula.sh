@@ -19,7 +19,6 @@ cat <<EOF
 class Gitte < Formula
   desc "Simple Git client for the terminal"
   homepage "https://github.com/gowizzard/gitte"
-  version "$version"
   license "MIT"
 
   on_macos do
