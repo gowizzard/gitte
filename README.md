@@ -7,23 +7,43 @@
 
 <h1 align="center">Gitte</h1>
 
-<p align="center">A simple Git client for the terminal.</p>
+<p align="center"><strong>The Git client for the terminal, built for developers and AI agents.</strong></p>
 
-`gitte` is a Git client for the terminal that is meant to be usable without prior Git knowledge. It shows the commit graph with colored lines, lists the uncommitted changes at the top, and can commit, push and pull. Every action works with the keyboard, the mouse or a finger, including in very small terminals such as [Rex](https://www.superlogical.com/rex/docs/what-is-rex) on the iPhone. `gitte` needs no program other than `git`.
+<p align="center">
+  <a href="https://github.com/gowizzard/gitte/releases/latest"><img src="https://img.shields.io/github/v/release/gowizzard/gitte" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/gowizzard/gitte" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS and Linux">
+</p>
+
+<p align="center">
+  <img src="docs/images/demo.gif" alt="Gitte showing the commit graph, a diff, a commit and a push" width="900">
+</p>
+
+Gitte shows your repository as a colored commit graph, puts the uncommitted changes at the top, and commits, pushes and pulls with one key each. You do not need to know Git to use it. Every action works with the keyboard, the mouse or a finger, and every action is also a command with JSON output, so that a coding agent works with the same tool as you do.
+
+```sh
+brew install gowizzard/tap/gitte
+gitte
+```
+
+## Why Gitte
+
+- **Made for people who do not live in Git.** Few keys, plain words in the footer, one main view. No raw Git output and no editor that opens on you.
+- **Made for agents.** `gitte status --json`, `gitte commit`, `gitte push` and the rest give an agent structured results and errors that say what to do next. `gitte show` lets the agent put its changes in front of you.
+- **One tool for both.** You see in the graph what the agent just committed, and the agent can point you at a commit in your open Gitte.
+- **Works on a phone.** Every view is usable down to about 27 columns and by tap, for example in [Rex](https://www.superlogical.com/rex/docs/what-is-rex) on the iPhone.
+- **Hard to break things.** Push never overwrites the remote, destructive actions ask in full words, and a stuck merge can always be aborted.
+- **Nothing to set up.** One binary, no configuration, and `git` is the only program it needs.
 
 ## Installation
 
-`gitte` is currently only available through [Homebrew](https://brew.sh), for macOS and Linux, on ARM64 and x86_64 each. There are no other package managers such as Apt yet.
+Gitte is available through [Homebrew](https://brew.sh) for macOS and Linux, on ARM64 and x86_64 each. There are no other package managers such as Apt yet.
 
 ```sh
 brew install gowizzard/tap/gitte
 ```
 
-At runtime `gitte` needs no program other than `git`.
-
-### Building from source
-
-You need Zig 0.17.1 and Git.
+To build it yourself you need Zig 0.17.1 and Git:
 
 ```sh
 zig build -Doptimize=ReleaseSafe
@@ -100,9 +120,36 @@ gitte show [REVISION] [-C PATH]
 
 In a Rex pane the command opens the changes in a floating pane in the same window and returns immediately, so an agent can show you what it changed. Another call replaces the previous floating pane. For an unknown revision the command exits with code 1 without opening anything. Outside Rex it shows the changes in the same terminal, and prints the patch as text when the output is redirected.
 
-### Commands for agents and scripts
+## Agents
 
-Everything the interface can do is also available as a command without the interface, so an agent can work with `gitte` directly without opening a pane.
+Everything the interface can do is also a command without the interface, so an agent can work with Gitte directly without opening a pane.
+
+### Skill
+
+So that an agent reaches for Gitte instead of raw `git`, Gitte brings its own skill and installs it:
+
+```sh
+gitte skill install
+```
+
+| Call | Installs for |
+|---|---|
+| `gitte skill install` | all agents below |
+| `gitte skill install claude` | Claude Code, in `~/.claude/skills` |
+| `gitte skill install codex` | Codex, in `~/.agents/skills` |
+| `gitte skill install gemini` | Gemini CLI, in `~/.agents/skills` |
+| `gitte skill install opencode` | OpenCode, in `~/.agents/skills` |
+| `gitte skill install copilot` | GitHub Copilot, in `~/.agents/skills` |
+
+With `--project` the skill goes into the current directory instead (`.claude/skills` and `.agents/skills`), so that you can commit it and everyone on the project gets it. `gitte skill` prints the skill without installing it.
+
+For an agent without skills, add this to the `AGENTS.md` of your project:
+
+```markdown
+Use `gitte` for Git work: `gitte status --json`, `gitte diff --json`, `gitte commit -m "..." --json`, `gitte push --json`. Run `gitte --help` for all commands. Show me changes with `gitte show`.
+```
+
+### Commands
 
 | Command | Effect |
 |---|---|
@@ -139,68 +186,21 @@ gitte commit -m "fix: round totals to cents" --json
 
 An open `gitte` reloads on its own after `gitte commit`, `gitte push` and `gitte pull`. With `gitte select` an agent can show you in the graph which commit it means.
 
-### Skill for agents
-
-So that an agent reaches for `gitte` instead of raw `git`, the repository ships a skill in `skills/gitte/SKILL.md`. For Claude Code, install it once for all projects:
-
-```sh
-mkdir -p ~/.claude/skills/gitte
-curl -fsSL https://raw.githubusercontent.com/gowizzard/gitte/main/skills/gitte/SKILL.md -o ~/.claude/skills/gitte/SKILL.md
-```
-
-For other agents, copy the file to wherever they read skills from, or reference it in the `AGENTS.md` of your project.
-
-## Development
-
-```sh
-zig build
-zig build test
-zig build run -- /path/to/repository
-```
-
-The program is then at `zig-out/bin/gitte`. Rules and structure are in `AGENTS.md` and under `docs/`.
-
-### Demo data
-
-```sh
-scripts/demo.sh
-zig-out/bin/gitte /tmp/gitte-demo/shop
-```
-
-The script creates a small shop with invented authors under `/tmp/gitte-demo`. It takes a different target as an argument. Running it again deletes the directory and rebuilds everything, so the initial state is restored after every test. It does not touch a directory it did not create itself.
-
-| Directory | Contents |
-|---|---|
-| `shop` | Main repository on `main`, two commits ahead of `origin`, with seven changed files (staged, edited, deleted), one new file and a stash |
-| `shop-tax-fix` | Worktree on `fix/tax-rounding` with one uncommitted change |
-| `shop-search` | Worktree on `feature/search`, one commit ahead of `origin`, with one edited file |
-| `shop-wishlist` | Worktree on `feature/wishlist` with two edited files and one new file |
-| `shop-release` | Worktree on `release/0.2`, without changes |
-| `shop-v0.1` | Worktree with no branch, on the tag `v0.1.0` |
-| `origin.git` | Local remote, so that push, pull and fetch work without a network |
-
-The history has 45 commits on nine branches with merges and three tags. Many commits change existing lines instead of only creating files. There is also a commit with twelve files, a binary file, a renamed file, a very long subject line and umlauts. `feature/coupons` is one commit ahead of and one behind `origin`, `feature/price-labels` produces a conflict in `src/money.ts` when merged into `main`, and `chore/ci` and `spike/offline-cache` exist only locally, `origin/renovate/eslint-9` only on the remote. The timestamps are relative to the time of the call, so the age of the commits stays the same.
-
-For long histories, `--commits 500` appends that many older commits with occasional merges:
-
-```sh
-scripts/demo.sh --commits 500
-```
-
 ## Limitations
 
-- The commit always takes everything. Selecting individual files, switching or creating branches, stash and undo are not available yet.
-- `gitte` does not refresh on its own. After changes from outside, `r` reloads.
-- `gitte` loads the latest 3000 commits across all branches. A branch whose tip is older can be selected in the branch list but not jumped to.
-- The colors follow the background color the terminal reports. If it reports none, `gitte` assumes a dark theme.
+- Left out on purpose: rebase with reordering, cherry-pick, creating tags, bisect, submodules and committing single lines of a file.
+- Gitte does not watch the working directory. After changes made outside of it, `r` reloads.
+- Gitte loads the latest 3000 commits across all branches. A branch whose tip is older can be selected in the branch list but not jumped to.
+- The colors follow the background color the terminal reports. If it reports none, Gitte assumes a dark theme.
 
-## More information
+## Contributing
 
-Here are some links to more information:
-
-- [Rex documentation](https://www.superlogical.com/rex/docs/what-is-rex)
-- [libvaxis](https://github.com/rockorager/libvaxis)
+Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test Gitte and what a pull request needs, and the [Code of Conduct](CODE_OF_CONDUCT.md) applies to everyone taking part.
 
 ## Help & questions
 
-If you have questions about `gitte`, you can reach Jonas Kwiedor on Slack at any time.
+If something does not work or you have a question, open an [issue](https://github.com/gowizzard/gitte/issues).
+
+## License
+
+Gitte is released under the [MIT license](LICENSE).

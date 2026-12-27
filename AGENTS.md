@@ -10,6 +10,7 @@ Git client for the terminal with commit graph, worktrees and branches, built for
 - `gitte show [REVISION]`: shows changes, in Rex as a floating pane
 - `gitte status|log|branches|diff|commit|push|pull|fetch|switch|merge|delete|stash|discard|abort --json`: the same actions without an interface, for agents
 - `gitte reload`, `gitte select REVISION`: control an open gitte
+- `gitte skill`, `gitte skill install [AGENT...]`: print the skill in `skills/gitte/SKILL.md` or install it for coding agents
 
 ## Rules
 
@@ -27,5 +28,6 @@ Git client for the terminal with commit graph, worktrees and branches, built for
 - `docs/architecture.md`: read before changes to modules, layout or memory management
 - `docs/integrations/rex.md`: read before changes to splits, floating panes, mouse or status
 - `docs/integrations/libvaxis.md`: read before changes to input, drawing or output
+- `CONTRIBUTING.md`: rules for contributors, the demo data and how the README animation is recorded with `docs/demo.tape`
 - `docs/operations.md`: read before a release or changes to `.github/` and `scripts/package.sh`
 - `docs/decisions/`: decisions with reasoning
