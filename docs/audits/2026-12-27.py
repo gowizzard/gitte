@@ -78,7 +78,10 @@ def observe():
     row = json.dumps(dict(file="code", line=1, text="x" * 1024)) + "\n"
     for count in (1, 4096):
         comments.write_text(row * count)
-        print("review rows", count, "returned", len(gitte(repo, "review")["comments"]))
+        result = subprocess.run([binary, "review", "--json"], cwd=repo, env=env, stdout=subprocess.PIPE)
+        answer = json.loads(result.stdout)
+        print("review rows", count, "returned", len(answer.get("comments", [])),
+              "error" if "error" in answer else "ok")
 
 
 def measure(repo, label, *args):

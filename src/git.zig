@@ -108,22 +108,48 @@ pub const Repo = struct {
         return self.act(arena, &.{ "git", "commit", "-m", message });
     }
 
-    pub fn commitPaths(self: Repo, arena: Allocator, message: []const u8, paths: []const []const u8) Error!Outcome {
+    fn stage(self: Repo, arena: Allocator, paths: []const []const u8) Error!Staged {
+        var specs: std.ArrayList([]const u8) = .empty;
         var add: std.ArrayList([]const u8) = .empty;
         try add.appendSlice(arena, &.{ "git", "add", "-A", "--" });
         for (paths) |path| {
-            const known = run(arena, self.io, self.root, &.{ "git", "ls-files", "--cached", "--others", "--", path }) catch "";
-            if (std.mem.trim(u8, known, "\r\n ").len > 0) try add.append(arena, path);
+            const spec = try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path});
+            try specs.append(arena, spec);
+            const known = run(arena, self.io, self.root, &.{ "git", "ls-files", "--cached", "--others", "--", spec }) catch "";
+            if (std.mem.trim(u8, known, "\r\n ").len > 0) try add.append(arena, spec);
         }
         if (add.items.len > 4) {
             const staged = try self.act(arena, add.items);
-            if (!staged.ok) return staged;
+            if (!staged.ok) return .{ .specs = specs.items, .failed = staged };
         }
+        return .{ .specs = specs.items };
+    }
+
+    pub fn commitPaths(self: Repo, arena: Allocator, message: []const u8, paths: []const []const u8) Error!Outcome {
+        const staged = try self.stage(arena, paths);
+        if (staged.failed) |outcome| return outcome;
 
         var commit: std.ArrayList([]const u8) = .empty;
         try commit.appendSlice(arena, &.{ "git", "commit", "-m", message, "--" });
-        try commit.appendSlice(arena, paths);
+        try commit.appendSlice(arena, staged.specs);
         return self.act(arena, commit.items);
+    }
+
+    pub fn pushRemote(self: Repo, arena: Allocator, branch: []const u8) Error!?[]const u8 {
+        const keys = [_][]const u8{
+            try std.fmt.allocPrint(arena, "branch.{s}.pushRemote", .{branch}),
+            "remote.pushDefault",
+            try std.fmt.allocPrint(arena, "branch.{s}.remote", .{branch}),
+        };
+        for (keys) |key| {
+            const name = try self.setting(arena, key) orelse continue;
+            if (!std.mem.eql(u8, name, ".")) return name;
+        }
+        const remotes = run(arena, self.io, self.root, &.{ "git", "remote" }) catch |err| switch (err) {
+            error.GitFailed => "",
+            else => |e| return e,
+        };
+        return chooseRemote(remotes);
     }
 
     pub fn push(self: Repo, arena: Allocator, branch: []const u8, upstream: bool) Error!Outcome {
@@ -132,8 +158,8 @@ pub const Repo = struct {
             error.GitFailed => "",
             else => |e| return e,
         };
-        var names = std.mem.tokenizeAny(u8, remotes, "\r\n");
-        const remote = names.next() orelse return .{ .ok = false, .text = "no remote to push to" };
+        if (std.mem.trim(u8, remotes, "\r\n ").len == 0) return .{ .ok = false, .text = "no remote to push to" };
+        const remote = try self.pushRemote(arena, branch) orelse return .{ .ok = false, .text = several_remotes };
         return self.act(arena, &.{ "git", "push", "--set-upstream", remote, branch });
     }
 
@@ -212,20 +238,28 @@ pub const Repo = struct {
 
     pub fn amend(self: Repo, arena: Allocator, message: ?[]const u8, paths: ?[]const []const u8) Error!Outcome {
         if (try self.isPushed(arena)) return .{ .ok = false, .text = "that commit is already pushed, make a new one" };
-        var add: std.ArrayList([]const u8) = .empty;
-        try add.appendSlice(arena, &.{ "git", "add", "-A" });
+        var commit: std.ArrayList([]const u8) = .empty;
+        try commit.appendSlice(arena, &.{ "git", "commit", "--amend" });
+        var specs: []const []const u8 = &.{};
         if (paths) |list| {
-            try add.append(arena, "--");
-            try add.appendSlice(arena, list);
-        }
-        if (paths == null or paths.?.len > 0) {
-            const staged = try self.act(arena, add.items);
+            const staged = try self.stage(arena, list);
+            if (staged.failed) |outcome| return outcome;
+            specs = staged.specs;
+            try commit.append(arena, "--only");
+        } else {
+            const staged = try self.act(arena, &.{ "git", "add", "-A" });
             if (!staged.ok) return staged;
         }
-        const text = message orelse return self.act(arena, &.{ "git", "commit", "--amend", "--no-edit" });
-        const body = std.mem.trim(u8, run(arena, self.io, self.root, &.{ "git", "log", "-1", "--format=%b" }) catch "", "\r\n ");
-        if (body.len == 0) return self.act(arena, &.{ "git", "commit", "--amend", "-m", text });
-        return self.act(arena, &.{ "git", "commit", "--amend", "-m", text, "-m", body });
+        if (message) |text| {
+            try commit.appendSlice(arena, &.{ "-m", text });
+            const body = std.mem.trim(u8, run(arena, self.io, self.root, &.{ "git", "log", "-1", "--format=%b" }) catch "", "\r\n ");
+            if (body.len > 0) try commit.appendSlice(arena, &.{ "-m", body });
+        } else {
+            try commit.append(arena, "--no-edit");
+        }
+        try commit.append(arena, "--");
+        try commit.appendSlice(arena, specs);
+        return self.act(arena, commit.items);
     }
 
     pub fn stashPush(self: Repo, arena: Allocator, name: []const u8) Error!Outcome {
@@ -403,6 +437,23 @@ pub const Repo = struct {
         return list;
     }
 
+    pub fn currentWorktree(self: Repo, arena: Allocator) Error!Worktree {
+        const out = try run(arena, self.io, self.root, &.{
+            "git", "status", "--porcelain=v2", "--branch", "--untracked-files=all",
+        });
+        var current: Worktree = .{ .path = self.root, .status = parseStatus(out) };
+        var lines = std.mem.tokenizeAny(u8, out, "\r\n");
+        while (lines.next()) |line| {
+            if (line[0] != '#') break;
+            if (std.mem.cutPrefix(u8, line, "# branch.oid ")) |oid| {
+                current.head = if (std.mem.eql(u8, oid, "(initial)")) unborn_head else oid;
+            } else if (std.mem.cutPrefix(u8, line, "# branch.head ")) |name| {
+                if (!std.mem.eql(u8, name, "(detached)")) current.branch = name;
+            }
+        }
+        return current;
+    }
+
     pub fn stashes(self: Repo, arena: Allocator) Error![]Commit {
         const out = run(arena, self.io, self.root, &.{ "git", "stash", "list", log_format }) catch |err| switch (err) {
             error.GitFailed => return &.{},
@@ -436,28 +487,59 @@ pub const Repo = struct {
 
     pub fn changes(self: Repo, arena: Allocator) Error!Details {
         var files: std.ArrayList(FileChange) = .empty;
-        const tracked = run(arena, self.io, self.root, &.{ "git", "diff", "--numstat", "HEAD", "--" }) catch |err| switch (err) {
-            error.GitFailed => "",
-            else => |e| return e,
-        };
-        try parseNumstat(arena, tracked, &files);
+        const tracked = try run(arena, self.io, self.root, &.{
+            "git", "diff", "--numstat", "-z", "--no-renames", try self.base(arena), "--",
+        });
+        var records = std.mem.tokenizeScalar(u8, tracked, 0);
+        while (records.next()) |record| try parseNumstat(arena, record, &files);
 
         const untracked = try run(arena, self.io, self.root, &.{
             "git", "ls-files", "--others", "--exclude-standard", "-z",
         });
         var paths = std.mem.tokenizeScalar(u8, untracked, 0);
         while (paths.next()) |path| {
-            const stat = try runAllowing(arena, self.io, self.root, &.{
-                "git", "diff", "--no-index", "--numstat", "--", "/dev/null", path,
-            }, 1);
-            const added, _ = std.mem.cutScalar(u8, stat, '\t') orelse .{ "", "" };
-            try files.append(arena, .{
-                .added = std.fmt.parseInt(u32, added, 10) catch null,
-                .deleted = 0,
-                .path = path,
-            });
+            try files.append(arena, .{ .added = self.lineCount(arena, path), .deleted = 0, .path = path });
         }
         return .{ .author = "", .email = "", .date = "", .message = "", .files = try files.toOwnedSlice(arena) };
+    }
+
+    fn base(self: Repo, arena: Allocator) Error![]const u8 {
+        const born = try self.act(arena, &.{ "git", "rev-parse", "--verify", "--quiet", "HEAD" });
+        if (born.ok) return "HEAD";
+        const empty = try run(arena, self.io, self.root, &.{ "git", "hash-object", "-t", "tree", "/dev/null" });
+        return std.mem.trim(u8, empty, "\r\n ");
+    }
+
+    fn lineCount(self: Repo, arena: Allocator, path: []const u8) ?u32 {
+        const full = std.fs.path.join(arena, &.{ self.root, path }) catch return null;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, full, arena, .limited(count_limit)) catch return null;
+        return countLines(bytes);
+    }
+
+    pub fn changedPaths(self: Repo, arena: Allocator, target: ?[]const u8) Error![]const []const u8 {
+        var paths: std.ArrayList([]const u8) = .empty;
+        if (target) |revision| {
+            const out = if (isRange(revision))
+                try run(arena, self.io, self.root, &.{ "git", "diff", "--name-only", "-z", revision, "--" })
+            else
+                try run(arena, self.io, self.root, &.{
+                    "git", "show", "--name-only", "-z", "--format=", "--diff-merges=first-parent", revision, "--",
+                });
+            var names = std.mem.tokenizeScalar(u8, out, 0);
+            while (names.next()) |name| try paths.append(arena, name);
+            return paths.items;
+        }
+        const tracked = try run(arena, self.io, self.root, &.{
+            "git", "diff", "--name-only", "-z", "--no-renames", try self.base(arena), "--",
+        });
+        var names = std.mem.tokenizeScalar(u8, tracked, 0);
+        while (names.next()) |name| try paths.append(arena, name);
+        const untracked = try run(arena, self.io, self.root, &.{
+            "git", "ls-files", "--others", "--exclude-standard", "-z",
+        });
+        var others = std.mem.tokenizeScalar(u8, untracked, 0);
+        while (others.next()) |name| try paths.append(arena, name);
+        return paths.items;
     }
 
     pub fn hasChanges(self: Repo, arena: Allocator) Error!bool {
@@ -494,17 +576,15 @@ pub const Repo = struct {
                 });
             }
         } else {
-            try argv.appendSlice(arena, &.{ "git", "diff", "--no-color", "--no-ext-diff", "--patch", "HEAD", "--" });
+            try argv.appendSlice(arena, &.{
+                "git", "diff", "--no-color", "--no-ext-diff", "--patch", "--no-renames", try self.base(arena), "--",
+            });
         }
         for (only) |path| try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path}));
         if (target != null) return run(arena, self.io, self.root, argv.items);
 
         var out: std.ArrayList(u8) = .empty;
-        const tracked = run(arena, self.io, self.root, argv.items) catch |err| switch (err) {
-            error.GitFailed => "",
-            else => |e| return e,
-        };
-        try out.appendSlice(arena, tracked);
+        try out.appendSlice(arena, try run(arena, self.io, self.root, argv.items));
 
         const untracked = try run(arena, self.io, self.root, &.{
             "git", "ls-files", "--others", "--exclude-standard", "-z",
@@ -845,6 +925,37 @@ pub fn parseDetails(arena: Allocator, bytes: []const u8) Allocator.Error!Details
     };
 }
 
+const Staged = struct {
+    specs: []const []const u8,
+    failed: ?Outcome = null,
+};
+
+pub const several_remotes = "there are several remotes and none is chosen for pushing, choose one with: git config remote.pushDefault NAME";
+
+const unborn_head = "0000000000000000000000000000000000000000";
+
+const count_limit = 8 * 1024 * 1024;
+
+pub fn chooseRemote(remotes: []const u8) ?[]const u8 {
+    var names = std.mem.tokenizeAny(u8, remotes, "\r\n");
+    const first = names.next() orelse return null;
+    var count: usize = 1;
+    var origin = std.mem.eql(u8, first, "origin");
+    while (names.next()) |name| {
+        count += 1;
+        if (std.mem.eql(u8, name, "origin")) origin = true;
+    }
+    if (count == 1) return first;
+    return if (origin) "origin" else null;
+}
+
+pub fn countLines(bytes: []const u8) ?u32 {
+    if (std.mem.findScalar(u8, bytes[0..@min(bytes.len, 8000)], 0) != null) return null;
+    var lines: u32 = @intCast(std.mem.count(u8, bytes, "\n"));
+    if (bytes.len > 0 and bytes[bytes.len - 1] != '\n') lines += 1;
+    return lines;
+}
+
 fn parseNumstat(arena: Allocator, bytes: []const u8, files: *std.ArrayList(FileChange)) Allocator.Error!void {
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
@@ -1104,4 +1215,18 @@ test "matchesPath takes a full path, a folder or the end of a path" {
     try std.testing.expect(!matchesPath("src/cart/total.ts", "src/car"));
     try std.testing.expect(!matchesPath("src/cart/total.ts", ""));
     try std.testing.expect(matchesAny("README.md", &.{ "docs", "README.md" }));
+}
+
+test "chooseRemote takes the only remote, then origin, and refuses to guess" {
+    try testing.expectEqualStrings("backup", chooseRemote("backup\n").?);
+    try testing.expectEqualStrings("origin", chooseRemote("archive\norigin\n").?);
+    try testing.expect(chooseRemote("archive\nmirror\n") == null);
+    try testing.expect(chooseRemote("") == null);
+}
+
+test "countLines counts like git and leaves binary files open" {
+    try testing.expectEqual(@as(?u32, 0), countLines(""));
+    try testing.expectEqual(@as(?u32, 2), countLines("a\nb\n"));
+    try testing.expectEqual(@as(?u32, 2), countLines("a\nb"));
+    try testing.expect(countLines("a\x00b") == null);
 }

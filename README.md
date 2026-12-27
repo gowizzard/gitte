@@ -118,7 +118,7 @@ For a repository on GitLab or GitHub the header shows, next to the branch, wheth
 Gitte asks the service directly and needs neither `glab` nor `gh`. It signs in with the login Git has stored for the host, or with `GITHUB_TOKEN` or `GITLAB_TOKEN`. When neither works, the header simply shows nothing, and `gitte remote` tells you why.
 
 > [!NOTE]
-> A host other than github.com counts as GitLab. For GitHub Enterprise set `git config gitte.forge github`, and `git config gitte.forge none` turns the status off. For a GitLab other than gitlab.com, `GITLAB_TOKEN` is only used when `GITLAB_HOST` names that host.
+> A host other than github.com counts as GitLab. For GitHub Enterprise set `git config gitte.forge github`, and `git config gitte.forge none` turns the status off. For a GitLab other than gitlab.com, `GITLAB_TOKEN` is only used when `GITLAB_HOST` names that host, and then it is used for that host alone.
 
 ### Mouse, touch and small terminals
 

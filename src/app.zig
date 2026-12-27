@@ -1414,7 +1414,11 @@ pub const App = struct {
                         const arena = self.diff_arena.allocator();
                         const file = view.diff.files[view.file];
                         const git_dir = try self.repo.gitDir(arena);
-                        const next = try review.set(arena, try review.load(arena, self.io, git_dir), .{
+                        const known = review.load(arena, self.io, git_dir) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            error.Unreadable => return self.setError("the comments could not be read, nothing was changed"),
+                        };
+                        const next = try review.set(arena, known, .{
                             .revision = view.revision,
                             .file = file.path,
                             .line = spot.line,
@@ -1637,7 +1641,10 @@ pub const App = struct {
             revision = if (git.isRange(given)) given else (self.repo.resolve(arena, given) catch null) orelse given;
         }
         const comments: []const review.Comment = if (self.repo.gitDir(arena)) |git_dir|
-            try review.load(arena, self.io, git_dir)
+            review.load(arena, self.io, git_dir) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.Unreadable => &.{},
+            }
         else |_|
             &.{};
         self.diff_view = .{

@@ -131,8 +131,9 @@ fn help(command: Command) []const u8 {
         \\
         ++ global_options,
         .push =>
-        \\Push the current branch. The first push creates the branch on the remote.
-        \\Nothing on the remote is ever overwritten.
+        \\Push the current branch. The first push creates the branch on the remote
+        \\Git is set to push to, else on the only remote, else on origin. Nothing
+        \\on the remote is ever overwritten.
         \\
         \\Examples:
         \\  gitte push
@@ -402,11 +403,10 @@ const Context = struct {
     }
 
     fn current(self: Context) !git.Worktree {
-        const worktrees = try self.repo.worktrees(self.arena);
-        for (worktrees) |worktree| {
-            if (std.mem.eql(u8, worktree.path, self.repo.root)) return worktree;
-        }
-        self.fail("{s} is not a worktree of this repository", .{self.repo.root});
+        return self.repo.currentWorktree(self.arena) catch |err| switch (err) {
+            error.GitFailed => self.fail("{s} is not a worktree of this repository", .{self.repo.root}),
+            else => |e| return e,
+        };
     }
 };
 
@@ -600,8 +600,12 @@ fn reviewCommand(context: Context) !void {
     const arena = context.arena;
     const words = context.options.paths;
     const git_dir = try context.repo.gitDir(arena);
-    const comments = try review.load(arena, context.io, git_dir);
-    if (words.len == 1 and std.mem.eql(u8, words[0], "clear")) {
+    const clearing = words.len == 1 and std.mem.eql(u8, words[0], "clear");
+    const comments = review.load(arena, context.io, git_dir) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.Unreadable => if (clearing) &.{} else context.fail("the comments could not be read, the file is damaged or too large: {s}", .{try review.path(arena, git_dir)}),
+    };
+    if (clearing) {
         review.save(arena, context.io, git_dir, &.{}) catch context.fail("the comments could not be removed", .{});
         const text = try std.fmt.allocPrint(arena, "cleared {d} {s}\n", .{ comments.len, if (comments.len == 1) "comment" else "comments" });
         return context.emit(.{ .ok = true, .cleared = comments.len }, text);
@@ -780,9 +784,8 @@ pub fn scopeOf(arena: Allocator, repo: git.Repo, words: []const []const u8, path
     if (given.len == 0) return scope;
 
     var only: std.ArrayList([]const u8) = .empty;
-    const all = try gitte.diff.parse(arena, try repo.patch(arena, scope.target, &.{}));
-    for (all.files) |changed| {
-        if (git.matchesAny(changed.path, given)) try only.append(arena, changed.path);
+    for (try repo.changedPaths(arena, scope.target)) |changed| {
+        if (git.matchesAny(changed, given)) try only.append(arena, changed);
     }
     if (only.items.len == 0) {
         no_match = if (scope.target) |revision|

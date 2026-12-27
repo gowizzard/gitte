@@ -103,11 +103,14 @@ pub fn describe(arena: Allocator, comments: []const Comment) Allocator.Error![]c
     return out.items;
 }
 
-pub fn load(arena: Allocator, io: Io, git_dir: []const u8) Allocator.Error![]const Comment {
+pub const LoadError = error{Unreadable} || Allocator.Error;
+
+pub fn load(arena: Allocator, io: Io, git_dir: []const u8) LoadError![]const Comment {
     const file = try path(arena, git_dir);
     const bytes = Dir.cwd().readFileAlloc(io, file, arena, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return &.{},
+        error.FileNotFound => return &.{},
+        else => return error.Unreadable,
     };
     return parse(arena, bytes);
 }
@@ -122,7 +125,9 @@ pub fn save(arena: Allocator, io: Io, git_dir: []const u8, comments: []const Com
         return;
     }
     try Dir.cwd().createDirPath(io, std.fs.path.dirname(file) orelse ".");
-    try Dir.cwd().writeFile(io, .{ .sub_path = file, .data = try serialize(arena, comments) });
+    const draft = try std.fmt.allocPrint(arena, "{s}.draft", .{file});
+    try Dir.cwd().writeFile(io, .{ .sub_path = draft, .data = try serialize(arena, comments) });
+    try Dir.renameAbsolute(draft, file, io);
 }
 
 test "set adds, replaces and removes a comment on a line" {

@@ -78,13 +78,19 @@ pub fn send(arena: Allocator, io: Io, dir: []const u8, command: Command) !usize 
         try Dir.renameAbsolute(draft, try inboxPath(arena, dir, id), io);
     }
 
+    var round: usize = 0;
+    while (round < wait_rounds) : (round += 1) {
+        var waiting = false;
+        for (ids.items) |id| {
+            if (pending(io, try inboxPath(arena, dir, id))) waiting = true;
+        }
+        if (!waiting) break;
+        io.sleep(.fromMilliseconds(poll_ms), .awake) catch break;
+    }
+
     var delivered: usize = 0;
     for (ids.items) |id| {
         const inbox = try inboxPath(arena, dir, id);
-        var round: usize = 0;
-        while (pending(io, inbox) and round < wait_rounds) : (round += 1) {
-            io.sleep(.fromMilliseconds(poll_ms), .awake) catch break;
-        }
         if (pending(io, inbox)) {
             unregister(arena, io, dir, id);
         } else {
