@@ -209,7 +209,8 @@ pub fn envToken(env: ?*const std.process.Environ.Map, remote: Remote) ?[]const u
             &.{ "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN" }
         else
             &.{},
-        .gitlab => if (std.ascii.eqlIgnoreCase(remote.host, "gitlab.com") or hostIs(map, "GITLAB_HOST", remote.host))
+        .gitlab => if (hostIs(map, "GITLAB_HOST", remote.host) or
+            (!isSet(map, "GITLAB_HOST") and std.ascii.eqlIgnoreCase(remote.host, "gitlab.com")))
             &.{"GITLAB_TOKEN"}
         else
             &.{},
@@ -219,6 +220,11 @@ pub fn envToken(env: ?*const std.process.Environ.Map, remote: Remote) ?[]const u
         if (secret.len > 0) return secret;
     }
     return null;
+}
+
+fn isSet(map: *const std.process.Environ.Map, name: []const u8) bool {
+    const value = map.get(name) orelse return false;
+    return std.mem.trim(u8, value, " /").len > 0;
 }
 
 fn hostIs(map: *const std.process.Environ.Map, name: []const u8, host: []const u8) bool {
@@ -262,27 +268,26 @@ const Answer = union(enum) {
     unreachable_host,
 };
 
+const body_limit = 1024 * 1024;
+
 fn get(arena: Allocator, client: *std.http.Client, url: []const u8, kind: Kind, token: ?[]const u8) Answer {
-    var body: std.Io.Writer.Allocating = .init(arena);
-    var privileged: [1]std.http.Header = undefined;
-    var count: usize = 0;
+    const buffer = arena.alloc(u8, body_limit) catch return .unreachable_host;
+    var body: std.Io.Writer = .fixed(buffer);
+    var authorization: std.http.Client.Request.Headers.Value = .default;
     if (token) |secret| {
-        privileged[0] = .{
-            .name = "Authorization",
-            .value = std.fmt.allocPrint(arena, "Bearer {s}", .{secret}) catch return .unreachable_host,
-        };
-        count = 1;
+        authorization = .{ .override = std.fmt.allocPrint(arena, "Bearer {s}", .{secret}) catch return .unreachable_host };
     }
     const accept: []const u8 = if (kind == .github) "application/vnd.github+json" else "application/json";
     const result = client.fetch(.{
         .location = .{ .url = url },
-        .response_writer = &body.writer,
+        .response_writer = &body,
         .keep_alive = false,
+        .redirect_behavior = .not_allowed,
+        .headers = .{ .authorization = authorization },
         .extra_headers = &.{.{ .name = "Accept", .value = accept }},
-        .privileged_headers = privileged[0..count],
     }) catch return .unreachable_host;
     if (result.status != .ok) return .{ .status = result.status };
-    return .{ .body = body.written() };
+    return .{ .body = body.buffered() };
 }
 
 pub const Query = struct {
