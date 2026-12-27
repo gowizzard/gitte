@@ -11,9 +11,8 @@
 
 Gitte shows your repository as a colored commit graph, puts the uncommitted changes at the top, and commits, pushes and pulls with one key each. You do not need to know Git to use it. Every action works with the keyboard, the mouse or a finger, and every action is also a command with JSON output, so that a coding agent works with the same tool as you do.
 
-```sh
+```bash
 brew install gowizzard/tap/gitte
-gitte
 ```
 
 ## Why Gitte
@@ -31,7 +30,7 @@ gitte
 
 ## Installation
 
-```sh
+```bash
 brew install gowizzard/tap/gitte
 ```
 
@@ -40,7 +39,7 @@ brew install gowizzard/tap/gitte
 
 To build it yourself you need Zig 0.17.1 and Git:
 
-```sh
+```bash
 zig build -Doptimize=ReleaseSafe
 rm -f ~/.local/bin/gitte && cp zig-out/bin/gitte ~/.local/bin/gitte
 ```
@@ -50,7 +49,7 @@ rm -f ~/.local/bin/gitte && cp zig-out/bin/gitte ~/.local/bin/gitte
 
 ## Usage
 
-```sh
+```bash
 gitte [PATH]
 ```
 
@@ -107,7 +106,7 @@ Below 84 columns `gitte` switches to a narrow view. It shows the graph with a ca
 
 ### Showing changes
 
-```sh
+```bash
 gitte show [REVISION] [-C PATH]
 ```
 
@@ -130,7 +129,7 @@ Everything the interface can do is also a command without the interface, so an a
 
 So that an agent reaches for Gitte instead of raw `git`, Gitte brings its own skill and installs it:
 
-```sh
+```bash
 gitte skill install
 ```
 
@@ -177,7 +176,7 @@ Use `gitte` for Git work: `gitte status --json`, `gitte diff --json`, `gitte com
 
 Every command accepts `-C PATH`, `--json` and `--help`. Without `--json` the output is meant for people. If a command fails, it exits with code 1: without `--json` the reason goes to stderr, with `--json` to stdout.
 
-```sh
+```bash
 gitte status --json
 gitte commit -m "fix: round totals to cents" --json
 ```

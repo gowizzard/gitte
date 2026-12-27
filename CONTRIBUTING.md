@@ -12,7 +12,7 @@ Thank you for wanting to help. Gitte is a small project maintained in spare time
 
 You need Zig 0.17.1 and Git. The Zig version is pinned because the standard library changes a lot between versions.
 
-```sh
+```bash
 zig build
 zig build test
 zig build run -- /path/to/repository
@@ -40,7 +40,7 @@ The program is then at `zig-out/bin/gitte`.
 
 ## Demo data
 
-```sh
+```bash
 scripts/demo.sh
 zig-out/bin/gitte /tmp/gitte-demo/shop
 ```
@@ -61,7 +61,7 @@ The history has 45 commits on nine branches with merges and three tags. Many com
 
 For long histories, `--commits 500` appends that many older commits with occasional merges:
 
-```sh
+```bash
 scripts/demo.sh --commits 500
 ```
 
@@ -70,7 +70,7 @@ scripts/demo.sh --commits 500
 
 The animation in the README is recorded with [VHS](https://github.com/charmbracelet/vhs) from `docs/demo.tape`:
 
-```sh
+```bash
 scripts/demo.sh
 PATH="$PWD/zig-out/bin:$PATH" vhs docs/demo.tape
 ```
