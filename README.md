@@ -10,12 +10,6 @@
 <p align="center"><strong>The Git client for the terminal, built for developers and AI agents.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/gowizzard/gitte/releases/latest"><img src="https://img.shields.io/github/v/release/gowizzard/gitte" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/gowizzard/gitte" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS and Linux">
-</p>
-
-<p align="center">
   <img src="docs/images/demo.gif" alt="Gitte showing the commit graph, a diff, a commit and a push" width="900">
 </p>
 
