@@ -1,4 +1,11 @@
-# A Simple Git Client for the Terminal
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/gitte-white.svg">
+    <img src="docs/images/gitte-black.svg" width="128" alt="gitte">
+  </picture>
+</p>
+
+<h1 align="center">A Simple Git Client for the Terminal</h1>
 
 `gitte` ist ein Git-Client für das Terminal, der ohne Git-Vorwissen bedienbar sein soll. Er zeigt den Commit-Graph mit farbigen Linien, ganz oben die Änderungen, die noch nicht committet sind, und kann committen, pushen und pullen. Jede Aktion geht mit der Tastatur, der Maus oder dem Finger, auch in sehr kleinen Terminals wie [Rex](https://www.superlogical.com/rex/docs/what-is-rex) auf dem iPhone. Außer `git` braucht `gitte` kein weiteres Programm.
 
