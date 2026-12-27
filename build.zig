@@ -28,6 +28,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    exe.root_module.addAnonymousImport("skill", .{ .root_source_file = b.path("skills/gitte/SKILL.md") });
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run gitte");

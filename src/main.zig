@@ -5,6 +5,7 @@ const app_module = @import("app.zig");
 const App = app_module.App;
 const Rex = @import("rex.zig").Rex;
 const cli = @import("cli.zig");
+const skill = @import("skill.zig");
 
 pub const panic = vaxis.Panic;
 
@@ -44,6 +45,9 @@ const usage =
     \\  reload         load the data again
     \\  select         select a commit
     \\
+    \\Agents:
+    \\  skill          print the skill for coding agents, or install it
+    \\
     \\Every command takes -C PATH, --json and --help. With --json a failed
     \\command prints {"ok": false, "error": "..."} and exits with status 1.
     \\
@@ -57,6 +61,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const rest = args[1..];
     if (rest.len > 0 and std.mem.eql(u8, rest[0], "show")) return show(init, rest[1..]);
+    if (rest.len > 0 and std.mem.eql(u8, rest[0], "skill")) return skill.run(init, rest[1..]);
     if (rest.len > 0) {
         if (cli.find(rest[0])) |command| return cli.run(init, command, rest[1..]);
     }
@@ -176,6 +181,7 @@ fn print(io: std.Io, text: []const u8) !void {
 
 test {
     _ = @import("cli.zig");
+    _ = @import("skill.zig");
     _ = @import("control.zig");
     _ = @import("rex.zig");
     _ = @import("theme.zig");
