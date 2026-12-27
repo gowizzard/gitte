@@ -21,6 +21,7 @@ const Options = struct {
     merge: bool = false,
     amend: bool = false,
     search: ?[]const u8 = null,
+    paths_only: bool = false,
 };
 
 const search_depth = 3000;
@@ -92,9 +93,16 @@ fn help(command: Command) []const u8 {
         \\  gitte diff
         \\  gitte diff HEAD~1
         \\  gitte diff main..feature --json
+        \\  gitte diff cart.ts
+        \\  gitte diff HEAD~1 src/tax README.md
+        \\
+        \\With PATH only the changes to these files are printed. PATH is a file
+        \\or a folder, relative to the root of the repository, or just the end
+        \\of a path such as the file name. Put -- before PATH when a file is
+        \\named like a branch.
         \\
         \\Usage:
-        \\  gitte diff [REVISION] [options]
+        \\  gitte diff [REVISION] [PATH...] [options]
         \\
         \\Options:
         \\
@@ -465,7 +473,11 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
     while (index < args.len) : (index += 1) {
         const arg: []const u8 = args[index];
         if (std.mem.eql(u8, arg, "--json")) continue;
-        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+        if (options.paths_only) {
+            paths.append(arena, arg) catch failWith(arena, io, options.json, "out of memory");
+        } else if (command == .diff and std.mem.eql(u8, arg, "--")) {
+            options.paths_only = true;
+        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             options.help = true;
         } else if (std.mem.eql(u8, arg, "-C")) {
             options.path = value(arena, io, options.json, args, &index);
@@ -485,7 +497,7 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
             options.create = true;
         } else if (takesNames(command) and arg.len > 0 and arg[0] != '-') {
             paths.append(arena, arg) catch failWith(arena, io, options.json, "out of memory");
-        } else if ((command == .diff or command == .select or command == .revert) and options.revision == null and arg.len > 0 and arg[0] != '-') {
+        } else if ((command == .select or command == .revert) and options.revision == null and arg.len > 0 and arg[0] != '-') {
             options.revision = arg;
         } else {
             const text = std.fmt.allocPrint(arena, "unexpected argument {s}, see gitte {s} --help", .{
@@ -500,7 +512,7 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
 
 fn takesNames(command: Command) bool {
     return switch (command) {
-        .commit, .discard, .@"switch", .merge, .delete, .stash, .worktree, .review => true,
+        .commit, .discard, .@"switch", .merge, .delete, .stash, .worktree, .review, .diff => true,
         else => false,
     };
 }
@@ -735,12 +747,11 @@ fn branches(context: Context) !void {
 
 fn diff(context: Context) !void {
     const arena = context.arena;
-    if (context.options.revision) |revision| {
-        if (!try context.repo.isRevision(arena, revision)) {
-            context.fail("{s} is not a revision in this repository", .{revision});
-        }
-    }
-    const patch = try context.repo.patch(arena, context.options.revision, &.{});
+    const scope = scopeOf(arena, context.repo, context.options.paths, context.options.paths_only) catch |err| switch (err) {
+        error.NoMatch => context.fail("{s}", .{no_match}),
+        else => |e| return e,
+    };
+    const patch = try context.repo.patch(arena, scope.target, scope.only);
     if (!context.options.json) return print(context.io, patch);
 
     const parsed = try gitte.diff.parse(arena, patch);
@@ -750,6 +761,40 @@ fn diff(context: Context) !void {
         out.* = .{ .path = file.path, .status = file.status, .added = file.added, .deleted = file.deleted };
     }
     try context.emit(.{ .added = parsed.added, .deleted = parsed.deleted, .files = files }, "");
+}
+
+pub const Scope = struct {
+    target: ?[]const u8 = null,
+    only: []const []const u8 = &.{},
+};
+
+pub var no_match: []const u8 = "";
+
+pub fn scopeOf(arena: Allocator, repo: git.Repo, words: []const []const u8, paths_only: bool) !Scope {
+    var scope: Scope = .{};
+    var given = words;
+    if (!paths_only and words.len > 0 and try repo.isRevision(arena, words[0])) {
+        scope.target = words[0];
+        given = words[1..];
+    }
+    if (given.len == 0) return scope;
+
+    var only: std.ArrayList([]const u8) = .empty;
+    const all = try gitte.diff.parse(arena, try repo.patch(arena, scope.target, &.{}));
+    for (all.files) |changed| {
+        if (git.matchesAny(changed.path, given)) try only.append(arena, changed.path);
+    }
+    if (only.items.len == 0) {
+        no_match = if (scope.target) |revision|
+            try std.fmt.allocPrint(arena, "{s} has no changes to {s}", .{ revision, given[0] })
+        else if (words.len == 1 and !paths_only)
+            try std.fmt.allocPrint(arena, "{s} is neither a revision nor a file with changes", .{given[0]})
+        else
+            try std.fmt.allocPrint(arena, "there are no uncommitted changes to {s}", .{given[0]});
+        return error.NoMatch;
+    }
+    scope.only = only.items;
+    return scope;
 }
 
 fn commit(context: Context) !void {

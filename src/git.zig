@@ -111,9 +111,14 @@ pub const Repo = struct {
     pub fn commitPaths(self: Repo, arena: Allocator, message: []const u8, paths: []const []const u8) Error!Outcome {
         var add: std.ArrayList([]const u8) = .empty;
         try add.appendSlice(arena, &.{ "git", "add", "-A", "--" });
-        try add.appendSlice(arena, paths);
-        const staged = try self.act(arena, add.items);
-        if (!staged.ok) return staged;
+        for (paths) |path| {
+            const known = run(arena, self.io, self.root, &.{ "git", "ls-files", "--cached", "--others", "--", path }) catch "";
+            if (std.mem.trim(u8, known, "\r\n ").len > 0) try add.append(arena, path);
+        }
+        if (add.items.len > 4) {
+            const staged = try self.act(arena, add.items);
+            if (!staged.ok) return staged;
+        }
 
         var commit: std.ArrayList([]const u8) = .empty;
         try commit.appendSlice(arena, &.{ "git", "commit", "-m", message, "--" });

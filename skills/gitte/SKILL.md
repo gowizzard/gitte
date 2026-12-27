@@ -11,7 +11,8 @@ description: Use the gitte CLI for everyday Git work in a repository - status, l
 
 - You need to know the state of a repository: what changed, which branch, how far from the remote, whether a merge is stuck.
 - You commit, push, pull or fetch, switch or create a branch, merge, or set changes aside.
-- You finished a change and the person should look at it: `gitte show`.
+- The person asks to see a diff or what changed: print it in your reply from `gitte diff`, see "Show the person".
+- The person wants to go through your changes and comment on lines: `gitte show`.
 - You want to point the person at a commit in their open gitte: `gitte select`.
 
 Use `git` instead for history rewriting, tags, blame, cherry-picks, remotes and configuration, and whenever `gitte` is not installed.
@@ -70,8 +71,16 @@ When a pull or merge stops, `gitte status --json` has `"merging": true` and list
 
 ## Show the person
 
-- `gitte show` shows the uncommitted changes, `gitte show REVISION` a commit or range. Inside Rex it opens a floating pane and returns at once. Use it when the person should look at what you changed.
-- `gitte show PATH...` or `gitte show REVISION PATH...` shows only these files or folders. The file name alone is enough (`gitte show cart.ts`). Use it when the person asks for the changes to one file; it fails with status 1 when that file has no changes.
+There are two ways, and the reply is the default.
+
+**In your reply.** When the person asks to see a diff, the changes to a file, or what a commit changed, they want it in the conversation, not in another window. The output of a command is not shown to them, so put it into your answer yourself:
+
+1. Run `gitte diff [REVISION] [PATH...]` without `--json`. `PATH` limits it to files or folders, and the file name alone is enough (`gitte diff cart.ts`, `gitte diff HEAD~1 src/tax`). It fails with status 1 when nothing matches.
+2. Write the result as one fenced `diff` code block per file, with the file path above it. Leave out the lines that start with `diff --git` and `index`.
+3. If it is long, run `gitte diff --json` first: it lists the files with their added and deleted lines. Above roughly 150 changed lines, show that list and the files the person most likely means, and offer the rest.
+
+**In a pane.** `gitte show [REVISION] [PATH...]` opens the same changes in gitte's own diff view, inside Rex as a floating pane, and returns at once. Use it only when the person asks for the pane or the diff view, or wants to comment on lines, see "Review comments". Do not open it as a way to answer "show me the diff".
+
 - `gitte select REVISION` makes every open gitte for this repository select that commit, so the person sees which one you mean.
 - An open gitte reloads by itself after `gitte commit`, `gitte push` and `gitte pull`. After changes made another way, run `gitte reload`.
 
@@ -79,7 +88,7 @@ When a pull or merge stops, `gitte status --json` has `"merging": true` and list
 
 The person can comment on single lines in the diff that `gitte show` opens. This is how they tell you what to change.
 
-1. Show your changes with `gitte show` and say that they can comment on lines.
+1. When the person wants to review your changes line by line, open them with `gitte show` and say that they can comment on lines.
 2. When they are done, read `gitte review --json`. Every comment has `file`, `line`, `side` (`new` for a line of the new version, `old` for a removed line), `code` with the text of that line, `text` with what the person wrote, and `revision` (empty for the uncommitted changes).
 3. Make the changes, then run `gitte review clear --json` so that handled comments do not come up again.
 

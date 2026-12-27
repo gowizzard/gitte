@@ -140,7 +140,9 @@ gitte show [REVISION] [PATH...] [-C PATH]
 | `gitte show src/cart.ts` | only the uncommitted changes to this file |
 | `gitte show HEAD~1 cart.ts docs` | only what a commit changed in this file and this folder |
 
-A path is a file or a folder relative to the root of the repository, or just the end of a path such as the file name. So "show me what you changed in cart.ts" is one call for your agent.
+A path is a file or a folder relative to the root of the repository, or just the end of a path such as the file name.
+
+When you ask your agent to show you a diff, it prints it right in the conversation, from `gitte diff` with the same paths. `gitte show` is for when you want the diff view itself, for example to comment on lines.
 
 > [!TIP]
 > In a Rex pane the command opens the changes in a floating pane in the same window and returns immediately, so an agent can show you what it changed. Another call replaces the previous floating pane.
@@ -188,7 +190,7 @@ Use `gitte` for Git work: `gitte status --json`, `gitte diff --json`, `gitte com
 | `gitte status` | Branch, distance to the remote and uncommitted changes |
 | `gitte log [-n N] [--search TEXT]` | The latest commits of all branches, 20 without `-n`; with `--search` only those with `TEXT` in the message, author or a branch name |
 | `gitte branches` | Worktrees, branches and branches that exist only on the remote |
-| `gitte diff [REVISION]` | Changes as a patch, with `--json` as a list of files |
+| `gitte diff [REVISION] [PATH...]` | Changes as a patch, with `--json` as a list of files; with `PATH` only these files or folders |
 | `gitte remote` | Pipeline of the newest pushed commit and the open merge or pull request of the branch |
 | `gitte review`, `gitte review clear` | The comments you left on lines of a diff, and removing them once they are dealt with |
 | `gitte commit -m MESSAGE [PATH...]` | Commit all uncommitted changes, with `PATH` only these files |

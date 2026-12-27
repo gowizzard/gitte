@@ -161,29 +161,15 @@ fn show(init: std.process.Init, args: []const [:0]const u8) !void {
         error.NotARepository => fail("{s} is not inside a Git repository", .{path}),
         else => |e| return e,
     };
-    if (words.items.len > 0 and try repo.isRevision(arena, words.items[0])) {
-        target = words.items[0];
-        try given.insertSlice(arena, 0, words.items[1..]);
-    } else {
-        try given.insertSlice(arena, 0, words.items);
-    }
-    if (target == null and given.items.len == 0 and !try repo.hasChanges(arena)) {
+    try words.appendSlice(arena, given.items);
+    const scope = cli.scopeOf(arena, repo, words.items, only_paths and words.items.len == given.items.len) catch |err| switch (err) {
+        error.NoMatch => fail("{s}", .{cli.no_match}),
+        else => |e| return e,
+    };
+    target = scope.target;
+    const only = scope.only;
+    if (target == null and only.len == 0 and !try repo.hasChanges(arena)) {
         return print(init.io, "gitte: no uncommitted changes\n");
-    }
-
-    var only: std.ArrayList([]const u8) = .empty;
-    if (given.items.len > 0) {
-        const all = try gitte.diff.parse(arena, try repo.patch(arena, target, &.{}));
-        for (all.files) |changed| {
-            if (gitte.git.matchesAny(changed.path, given.items)) try only.append(arena, changed.path);
-        }
-        if (only.items.len == 0) {
-            if (given.items.len == 1 and target == null and words.items.len == 1) {
-                fail("{s} is neither a revision nor a file with changes", .{given.items[0]});
-            }
-            if (target) |revision| fail("{s} has no changes to {s}", .{ revision, given.items[0] });
-            fail("there are no uncommitted changes to {s}", .{given.items[0]});
-        }
     }
 
     var rex: Rex = .init(init.io, init.environ_map);
@@ -192,12 +178,12 @@ fn show(init: std.process.Init, args: []const [:0]const u8) !void {
         var command: std.ArrayList([]const u8) = .empty;
         try command.appendSlice(arena, &.{ exe, "show", "--here" });
         if (target) |revision| try command.append(arena, revision);
-        if (only.items.len > 0) {
+        if (only.len > 0) {
             try command.append(arena, "--");
-            try command.appendSlice(arena, only.items);
+            try command.appendSlice(arena, only);
         }
 
-        const subject: []const u8 = if (only.items.len == 1) std.fs.path.basename(only.items[0]) else target orelse "uncommitted changes";
+        const subject: []const u8 = if (only.len == 1) std.fs.path.basename(only[0]) else target orelse "uncommitted changes";
         const label = try std.fmt.allocPrint(arena, show_label ++ "{s}", .{subject});
         rex.closeLabeled(arena, show_label);
         rex.open(arena, .float, repo.root, label, command.items) catch fail("rex could not open the floating pane", .{});
@@ -205,8 +191,8 @@ fn show(init: std.process.Init, args: []const [:0]const u8) !void {
     }
 
     const interactive = std.Io.File.stdout().isTty(init.io) catch false;
-    if (interactive) return runApp(init, repo.root, .{ .diff = .{ .target = target, .file = file, .only = only.items } });
-    return print(init.io, try repo.patch(arena, target, only.items));
+    if (interactive) return runApp(init, repo.root, .{ .diff = .{ .target = target, .file = file, .only = only } });
+    return print(init.io, try repo.patch(arena, target, only));
 }
 
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
