@@ -83,6 +83,29 @@ fn runApp(init: std.process.Init, path: []const u8, start: app_module.Start) !vo
     try app.run();
 }
 
+const show_usage =
+    \\Show changes to a person. Without REVISION these are the uncommitted
+    \\changes, including new files. Inside Rex they open in a floating pane
+    \\and the command returns at once; another call replaces that pane.
+    \\Outside Rex they are shown in this terminal, or printed as a patch
+    \\when the output is redirected.
+    \\
+    \\Examples:
+    \\  gitte show
+    \\  gitte show HEAD~1
+    \\  gitte show main..feature
+    \\
+    \\Usage:
+    \\  gitte show [REVISION] [options]
+    \\
+    \\Options:
+    \\      --here     show the changes in this terminal, also inside Rex
+    \\      --file N   start at the file with this number, counted from 0
+    \\  -C PATH        use the repository at PATH
+    \\  -h, --help     show this help
+    \\
+;
+
 fn show(init: std.process.Init, args: []const [:0]const u8) !void {
     const arena = init.arena.allocator();
     var path: []const u8 = ".";
@@ -92,7 +115,9 @@ fn show(init: std.process.Init, args: []const [:0]const u8) !void {
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
-        if (std.mem.eql(u8, arg, "-C")) {
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            return print(init.io, show_usage);
+        } else if (std.mem.eql(u8, arg, "-C")) {
             index += 1;
             if (index >= args.len) fail("-C needs a path", .{});
             path = args[index];
