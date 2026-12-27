@@ -32,9 +32,11 @@ brew livecheck --formula gowizzard/tap/gitte
 - No `livecheck` block: the default strategy finds the newest tag by itself, and Homebrew says to leave the block out in that case.
 - The formula keeps a `test do` block, the archives are verified with `sha256`, and the layout is `Formula/gitte.rb` in a repository named `homebrew-tap`, as `brew tap-new` creates it.
 - A version update in the tap is committed as `gitte <version>`, the format Homebrew asks for.
-- Homebrew's documentation describes a formula as built from source and a cask as the package type for prebuilt binaries, but it gives no rule for third-party taps. gitte stays a formula: that is what `brew install gowizzard/tap/gitte` on macOS and Linux has been verified with.
+- The tap carries the workflows `tests.yml` and `publish.yml` and the Dependabot settings unchanged from `brew tap-new`. `tests.yml` runs `brew test-bot` on every push and pull request, on macOS and Linux.
+- The tap has no `autobump.yml`. `brew bump-formula-pr` stops with `Could not find 'url' stanza!` on a formula with one archive per platform, so the release workflow keeps writing the formula itself.
+- gitte stays a formula and is not a cask. A cask was tried on 2026-12-27: style, audit, livecheck, `brew bump-cask-pr` and the installation on Linux ARM64 all worked, but Homebrew marks cask downloads on macOS as quarantined and the binary, which is only signed ad hoc, did not start. A cask needs binaries signed with an Apple Developer ID and notarized. The cause was not seen on screen, only the quarantine attribute and the hanging start.
 
-Checked on 2026-12-27 with Homebrew 7.0.22 against the formula of `v0.3.2`: `brew style` and `brew livecheck` were clean, `brew audit` reported only the redundant `version`, which is removed since. Not verified: the audit of a formula written without that line, the next release is the first one.
+Checked on 2026-12-27 with Homebrew 7.0.22: `brew style`, `brew livecheck` and the first `brew test-bot` run in the tap passed for the formula without a `version` line. Not verified: a release through the changed workflow.
 
 ## Workflow rules
 
