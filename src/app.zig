@@ -1766,7 +1766,7 @@ pub const App = struct {
         }
 
         const compact = win.width < 84;
-        const footer_height: u16 = if (compact and win.height >= 20) 3 else 1;
+        const footer_height: u16 = if (win.width < two_line_width and win.height >= 20) 3 else 1;
         const spacer: u16 = if (footer_height == 1 and win.height >= 14) 1 else 0;
         self.layout = .{
             .body_top = 1,
@@ -2089,7 +2089,7 @@ pub const App = struct {
     fn drawHeader(self: *App, win: Window) void {
         const arena = self.frame_arena.allocator();
         const bar = win.child(.{ .height = 1 });
-        const bg = self.theme.surface();
+        const bg = .default;
         bar.fill(.{ .style = .{ .bg = bg } });
 
         var col = put(bar, 1, 0, bar.width, std.fs.path.basename(self.repo.root), .{ .bg = bg, .bold = true });
@@ -2249,7 +2249,7 @@ pub const App = struct {
     fn drawTabBar(self: *App, win: Window) void {
         const top = self.layout.footer_row;
         const bar = win.child(.{ .y_off = top, .height = 3 });
-        const bg = self.theme.surface();
+        const bg = .default;
         bar.fill(.{ .style = .{ .bg = bg } });
 
         const hints = self.footerHints(bar.width);
@@ -2306,7 +2306,7 @@ pub const App = struct {
     fn drawFooter(self: *App, win: Window) void {
         if (self.layout.footer_height == 3) return self.drawTabBar(win);
         const bar = win.child(.{ .y_off = win.height - 1, .height = 1 });
-        const bg = self.theme.surface();
+        const bg = .default;
         bar.fill(.{ .style = .{ .bg = bg } });
 
         const buttons = self.layout.compact;
