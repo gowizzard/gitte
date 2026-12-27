@@ -17,16 +17,16 @@ brew install gowizzard/tap/gitte
 
 ## Why Gitte
 
-<p align="center">
-  <img src="docs/images/demo.gif" alt="Gitte showing the commit graph, a diff, a commit and a push" width="900">
-</p>
-
 - **Made for people who do not live in Git.** Few keys, plain words in the footer, one main view. No raw Git output and no editor that opens on you.
 - **Made for agents.** `gitte status --json`, `gitte commit`, `gitte push` and the rest give an agent structured results and errors that say what to do next. `gitte show` lets the agent put its changes in front of you.
 - **One tool for both.** You see in the graph what the agent just committed, and the agent can point you at a commit in your open Gitte.
 - **Works on a phone.** Every view is usable down to about 27 columns and by tap, for example in [Rex](https://www.superlogical.com/rex/docs/what-is-rex) on the iPhone.
 - **Hard to break things.** Push never overwrites the remote, destructive actions ask in full words, and a stuck merge can always be aborted.
 - **Nothing to set up.** One binary, no configuration, and `git` is the only program it needs.
+
+<p align="center">
+  <img src="docs/images/demo.gif" alt="Gitte showing the commit graph, a diff, a commit and a push" width="900">
+</p>
 
 ## Installation
 
