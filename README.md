@@ -13,24 +13,24 @@
 
 ## Installation
 
-`gitte` ist aktuell nur über [Homebrew](https://brew.sh) verfügbar, für macOS und Linux, jeweils auf ARM64 und x86_64. Andere Paketmanager wie Apt gibt es noch nicht.
+`gitte` is currently only available through [Homebrew](https://brew.sh), for macOS and Linux, on ARM64 and x86_64 each. There are no other package managers such as Apt yet.
 
 ```sh
 brew install gowizzard/tap/gitte
 ```
 
-Zur Laufzeit braucht `gitte` nur `git`.
+At runtime `gitte` needs no program other than `git`.
 
-### Aus dem Quelltext bauen
+### Building from source
 
-Du brauchst Zig 0.17.1 und Git.
+You need Zig 0.17.1 and Git.
 
 ```sh
 zig build -Doptimize=ReleaseSafe
 rm -f ~/.local/bin/gitte && cp zig-out/bin/gitte ~/.local/bin/gitte
 ```
 
-Die alte Datei erst löschen und dann kopieren. Wird sie nur überschrieben, beendet macOS das Programm beim Start mit Signal 9.
+Delete the old file first and then copy. If you only overwrite it, macOS kills the program at startup with signal 9.
 
 ## Usage
 
