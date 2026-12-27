@@ -116,6 +116,7 @@ pub const Start = union(enum) {
 pub const DiffStart = struct {
     target: ?[]const u8,
     file: usize = 0,
+    only: []const []const u8 = &.{},
 };
 
 const Input = struct {
@@ -395,7 +396,7 @@ pub const App = struct {
         self.reportStatus(.working);
         switch (self.start) {
             .browse => try self.reload(),
-            .diff => |diff| try self.showDiff(diff.target, diff.file),
+            .diff => |diff| try self.showDiffOf(diff.target, diff.file, diff.only),
         }
         self.reportStatus(.idle);
 
@@ -1608,11 +1609,15 @@ pub const App = struct {
     }
 
     fn showDiff(self: *App, target: ?[]const u8, file: usize) !void {
+        return self.showDiffOf(target, file, &.{});
+    }
+
+    fn showDiffOf(self: *App, target: ?[]const u8, file: usize, only: []const []const u8) !void {
         self.diff_view = null;
         _ = self.diff_arena.reset(.retain_capacity);
         const arena = self.diff_arena.allocator();
 
-        const bytes = self.repo.patch(arena, target) catch |err| switch (err) {
+        const bytes = self.repo.patch(arena, target, only) catch |err| switch (err) {
             error.GitFailed => {
                 self.setMessage("git could not produce the diff", .{});
                 return;

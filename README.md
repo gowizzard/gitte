@@ -133,7 +133,7 @@ Below 84 columns `gitte` switches to a narrow view. It shows the graph with a ca
 ### Showing changes
 
 ```bash
-gitte show [REVISION] [-C PATH]
+gitte show [REVISION] [PATH...] [-C PATH]
 ```
 
 | Call | Shows |
@@ -141,6 +141,10 @@ gitte show [REVISION] [-C PATH]
 | `gitte show` | the uncommitted changes, including new files |
 | `gitte show HEAD~1` | a commit |
 | `gitte show main..feature` | the difference between two states |
+| `gitte show src/cart.ts` | only the uncommitted changes to this file |
+| `gitte show HEAD~1 cart.ts docs` | only what a commit changed in this file and this folder |
+
+A path is a file or a folder relative to the root of the repository, or just the end of a path such as the file name. So "show me what you changed in cart.ts" is one call for your agent.
 
 > [!TIP]
 > In a Rex pane the command opens the changes in a floating pane in the same window and returns immediately, so an agent can show you what it changed. Another call replaces the previous floating pane.

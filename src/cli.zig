@@ -740,7 +740,7 @@ fn diff(context: Context) !void {
             context.fail("{s} is not a revision in this repository", .{revision});
         }
     }
-    const patch = try context.repo.patch(arena, context.options.revision);
+    const patch = try context.repo.patch(arena, context.options.revision, &.{});
     if (!context.options.json) return print(context.io, patch);
 
     const parsed = try gitte.diff.parse(arena, patch);

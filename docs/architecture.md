@@ -148,6 +148,8 @@ Files instead of a socket, because `git` stays the only foreign program, no port
 
 `gitte` shows diffs itself and calls no pager. `git.Repo.patch` returns the text: for a revision `git show --format= --diff-merges=first-parent`, so that a merge commit shows its changes too, for a range `git diff`, for the uncommitted changes `git diff HEAD` plus `git diff --no-index /dev/null <file>` per untracked file.
 
+`gitte show [REVISION] PATH...` limits the diff to files. `git.matchesPath` compares every given path with the files of the full diff: the same path, a folder above it, or the end of the path after a `/`, so the file name alone is enough. The matching files then go to Git as `:(top,literal)` pathspecs, and to the floating pane after `--`. The first word counts as a revision when Git knows it as one, otherwise as a path; `--` forces paths. No match ends with exit code 1 before anything opens.
+
 The same view runs in three ways:
 
 - without Rex in the same terminal, over the graph view

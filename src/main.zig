@@ -103,9 +103,16 @@ const show_usage =
     \\  gitte show
     \\  gitte show HEAD~1
     \\  gitte show main..feature
+    \\  gitte show src/cart.ts
+    \\  gitte show HEAD~1 cart.ts docs
+    \\
+    \\With PATH only the changes to these files are shown. PATH is a file or
+    \\a folder, relative to the root of the repository, or just the end of a
+    \\path such as the file name. Put -- before PATH when a file is named like
+    \\a branch.
     \\
     \\Usage:
-    \\  gitte show [REVISION] [options]
+    \\  gitte show [REVISION] [PATH...] [options]
     \\
     \\Options:
     \\      --here     show the changes in this terminal, also inside Rex
@@ -121,10 +128,15 @@ fn show(init: std.process.Init, args: []const [:0]const u8) !void {
     var target: ?[]const u8 = null;
     var here = false;
     var file: usize = 0;
+    var only_paths = false;
+    var words: std.ArrayList([]const u8) = .empty;
+    var given: std.ArrayList([]const u8) = .empty;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
-        const arg = args[index];
-        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+        const arg: []const u8 = args[index];
+        if (only_paths) {
+            try given.append(arena, arg);
+        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             return print(init.io, show_usage);
         } else if (std.mem.eql(u8, arg, "-C")) {
             index += 1;
@@ -136,10 +148,12 @@ fn show(init: std.process.Init, args: []const [:0]const u8) !void {
             index += 1;
             if (index >= args.len) fail("--file needs a number", .{});
             file = std.fmt.parseInt(usize, args[index], 10) catch fail("--file needs a number", .{});
-        } else if (target == null) {
-            target = arg;
+        } else if (std.mem.eql(u8, arg, "--")) {
+            only_paths = true;
+        } else if (arg.len > 0 and arg[0] == '-') {
+            fail("unexpected argument {s}, see gitte show --help", .{arg});
         } else {
-            fail("unexpected argument {s}", .{arg});
+            try words.append(arena, arg);
         }
     }
 
@@ -147,10 +161,29 @@ fn show(init: std.process.Init, args: []const [:0]const u8) !void {
         error.NotARepository => fail("{s} is not inside a Git repository", .{path}),
         else => |e| return e,
     };
-    if (target) |revision| {
-        if (!try repo.isRevision(arena, revision)) fail("{s} is not a revision in this repository", .{revision});
-    } else if (!try repo.hasChanges(arena)) {
+    if (words.items.len > 0 and try repo.isRevision(arena, words.items[0])) {
+        target = words.items[0];
+        try given.insertSlice(arena, 0, words.items[1..]);
+    } else {
+        try given.insertSlice(arena, 0, words.items);
+    }
+    if (target == null and given.items.len == 0 and !try repo.hasChanges(arena)) {
         return print(init.io, "gitte: no uncommitted changes\n");
+    }
+
+    var only: std.ArrayList([]const u8) = .empty;
+    if (given.items.len > 0) {
+        const all = try gitte.diff.parse(arena, try repo.patch(arena, target, &.{}));
+        for (all.files) |changed| {
+            if (gitte.git.matchesAny(changed.path, given.items)) try only.append(arena, changed.path);
+        }
+        if (only.items.len == 0) {
+            if (given.items.len == 1 and target == null and words.items.len == 1) {
+                fail("{s} is neither a revision nor a file with changes", .{given.items[0]});
+            }
+            if (target) |revision| fail("{s} has no changes to {s}", .{ revision, given.items[0] });
+            fail("there are no uncommitted changes to {s}", .{given.items[0]});
+        }
     }
 
     var rex: Rex = .init(init.io, init.environ_map);
@@ -159,16 +192,21 @@ fn show(init: std.process.Init, args: []const [:0]const u8) !void {
         var command: std.ArrayList([]const u8) = .empty;
         try command.appendSlice(arena, &.{ exe, "show", "--here" });
         if (target) |revision| try command.append(arena, revision);
+        if (only.items.len > 0) {
+            try command.append(arena, "--");
+            try command.appendSlice(arena, only.items);
+        }
 
-        const label = try std.fmt.allocPrint(arena, show_label ++ "{s}", .{target orelse "uncommitted changes"});
+        const subject: []const u8 = if (only.items.len == 1) std.fs.path.basename(only.items[0]) else target orelse "uncommitted changes";
+        const label = try std.fmt.allocPrint(arena, show_label ++ "{s}", .{subject});
         rex.closeLabeled(arena, show_label);
         rex.open(arena, .float, repo.root, label, command.items) catch fail("rex could not open the floating pane", .{});
         return print(init.io, "gitte: opened the changes in a floating pane\n");
     }
 
     const interactive = std.Io.File.stdout().isTty(init.io) catch false;
-    if (interactive) return runApp(init, repo.root, .{ .diff = .{ .target = target, .file = file } });
-    return print(init.io, try repo.patch(arena, target));
+    if (interactive) return runApp(init, repo.root, .{ .diff = .{ .target = target, .file = file, .only = only.items } });
+    return print(init.io, try repo.patch(arena, target, only.items));
 }
 
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {

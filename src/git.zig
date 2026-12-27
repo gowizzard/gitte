@@ -477,21 +477,25 @@ pub const Repo = struct {
         return true;
     }
 
-    pub fn patch(self: Repo, arena: Allocator, target: ?[]const u8) Error![]const u8 {
+    pub fn patch(self: Repo, arena: Allocator, target: ?[]const u8, only: []const []const u8) Error![]const u8 {
+        var argv: std.ArrayList([]const u8) = .empty;
         if (target) |revision| {
-            if (isRange(revision)) return run(arena, self.io, self.root, &.{
-                "git", "diff", "--no-color", "--no-ext-diff", "--patch", revision, "--",
-            });
-            return run(arena, self.io, self.root, &.{
-                "git",       "show",                       "--no-color", "--no-ext-diff", "--patch",
-                "--format=", "--diff-merges=first-parent", revision,     "--",
-            });
+            if (isRange(revision)) {
+                try argv.appendSlice(arena, &.{ "git", "diff", "--no-color", "--no-ext-diff", "--patch", revision, "--" });
+            } else {
+                try argv.appendSlice(arena, &.{
+                    "git",       "show",                       "--no-color", "--no-ext-diff", "--patch",
+                    "--format=", "--diff-merges=first-parent", revision,     "--",
+                });
+            }
+        } else {
+            try argv.appendSlice(arena, &.{ "git", "diff", "--no-color", "--no-ext-diff", "--patch", "HEAD", "--" });
         }
+        for (only) |path| try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path}));
+        if (target != null) return run(arena, self.io, self.root, argv.items);
 
         var out: std.ArrayList(u8) = .empty;
-        const tracked = run(arena, self.io, self.root, &.{
-            "git", "diff", "--no-color", "--no-ext-diff", "--patch", "HEAD", "--",
-        }) catch |err| switch (err) {
+        const tracked = run(arena, self.io, self.root, argv.items) catch |err| switch (err) {
             error.GitFailed => "",
             else => |e| return e,
         };
@@ -502,6 +506,7 @@ pub const Repo = struct {
         });
         var paths = std.mem.tokenizeScalar(u8, untracked, 0);
         while (paths.next()) |path| {
+            if (only.len > 0 and !matchesAny(path, only)) continue;
             const added = try runAllowing(arena, self.io, self.root, &.{
                 "git", "diff", "--no-color", "--no-ext-diff", "--no-index", "--patch", "--", "/dev/null", path,
             }, 1);
@@ -542,6 +547,24 @@ pub fn withStashes(arena: Allocator, commits: []const Commit, stashes: []const C
         out.appendAssumeCapacity(commit);
     }
     return out.toOwnedSlice(arena);
+}
+
+pub fn matchesPath(file: []const u8, given: []const u8) bool {
+    var spec = given;
+    while (std.mem.cutPrefix(u8, spec, "./")) |rest| spec = rest;
+    spec = std.mem.trimEnd(u8, spec, "/");
+    if (spec.len == 0) return false;
+    if (std.mem.eql(u8, file, spec)) return true;
+    if (file.len <= spec.len) return false;
+    if (std.mem.startsWith(u8, file, spec) and file[spec.len] == '/') return true;
+    return std.mem.endsWith(u8, file, spec) and file[file.len - spec.len - 1] == '/';
+}
+
+pub fn matchesAny(file: []const u8, given: []const []const u8) bool {
+    for (given) |spec| {
+        if (matchesPath(file, spec)) return true;
+    }
+    return false;
 }
 
 pub fn localName(branch: []const u8) []const u8 {
@@ -1065,4 +1088,15 @@ test "explain names a commit that cannot be reverted and a worktree with changes
         "that worktree has uncommitted changes, commit or discard them first",
         explain("fatal: '/tmp/shop-search' contains modified or untracked files, use --force to delete it\n"),
     );
+}
+
+test "matchesPath takes a full path, a folder or the end of a path" {
+    try std.testing.expect(matchesPath("src/cart/total.ts", "src/cart/total.ts"));
+    try std.testing.expect(matchesPath("src/cart/total.ts", "./src/cart/"));
+    try std.testing.expect(matchesPath("src/cart/total.ts", "total.ts"));
+    try std.testing.expect(matchesPath("src/cart/total.ts", "cart/total.ts"));
+    try std.testing.expect(!matchesPath("src/cart/total.ts", "otal.ts"));
+    try std.testing.expect(!matchesPath("src/cart/total.ts", "src/car"));
+    try std.testing.expect(!matchesPath("src/cart/total.ts", ""));
+    try std.testing.expect(matchesAny("README.md", &.{ "docs", "README.md" }));
 }

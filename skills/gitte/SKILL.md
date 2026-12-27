@@ -71,6 +71,7 @@ When a pull or merge stops, `gitte status --json` has `"merging": true` and list
 ## Show the person
 
 - `gitte show` shows the uncommitted changes, `gitte show REVISION` a commit or range. Inside Rex it opens a floating pane and returns at once. Use it when the person should look at what you changed.
+- `gitte show PATH...` or `gitte show REVISION PATH...` shows only these files or folders. The file name alone is enough (`gitte show cart.ts`). Use it when the person asks for the changes to one file; it fails with status 1 when that file has no changes.
 - `gitte select REVISION` makes every open gitte for this repository select that commit, so the person sees which one you mean.
 - An open gitte reloads by itself after `gitte commit`, `gitte push` and `gitte pull`. After changes made another way, run `gitte reload`.
 
