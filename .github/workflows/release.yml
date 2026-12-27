@@ -4,19 +4,19 @@ on:
   release:
     types: [published]
 
+permissions: {}
+
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-    environment:
-      name: release
-      url: ${{ github.event.release.html_url }}
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Check version
         run: |
@@ -28,7 +28,7 @@ jobs:
           fi
 
       - name: Setup zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
 
       - name: Test
         run: zig build test
@@ -36,21 +36,56 @@ jobs:
       - name: Build packages
         run: ./scripts/package.sh
 
+      - name: Write Homebrew formula
+        run: ./scripts/formula.sh > dist/gitte.rb
+
       - name: Generate release notes
         id: notes
-        uses: orhun/git-cliff-action@v4
+        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
         with:
           args: --current --strip all
         env:
           OUTPUT: release-notes.md
 
+      - name: Collect release notes
+        env:
+          NOTES: ${{ steps.notes.outputs.changelog }}
+        run: cp "$NOTES" dist/release-notes.md
+
+      - name: Hand over the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            dist/gitte-*.tar.gz
+            dist/checksums.txt
+            dist/gitte.rb
+            dist/release-notes.md
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    environment:
+      name: release
+      url: ${{ github.event.release.html_url }}
+    steps:
+      - name: Fetch the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
       - name: Update GitHub release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NOTES: ${{ steps.notes.outputs.changelog }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release upload "$GITHUB_REF_NAME" dist/gitte-*.tar.gz dist/checksums.txt --clobber
-          gh release edit "$GITHUB_REF_NAME" --notes-file "$NOTES"
+          gh release edit "$GITHUB_REF_NAME" --notes-file dist/release-notes.md
 
       - name: Update Homebrew tap
         if: ${{ !github.event.release.prerelease }}
@@ -61,9 +96,12 @@ jobs:
             echo "::warning::HOMEBREW_TAP_TOKEN is not set, the tap was not updated"
             exit 0
           fi
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/gowizzard/homebrew-tap.git" tap
+          git clone \
+            -c credential.helper= \
+            -c credential.helper='!f() { echo "username=x-access-token"; echo "password=$HOMEBREW_TAP_TOKEN"; }; f' \
+            https://github.com/gowizzard/homebrew-tap.git tap
           mkdir -p tap/Formula
-          ./scripts/formula.sh > tap/Formula/gitte.rb
+          cp dist/gitte.rb tap/Formula/gitte.rb
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
