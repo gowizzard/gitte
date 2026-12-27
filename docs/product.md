@@ -1,51 +1,51 @@
-# Produkt
+# Product
 
-Anforderungen von Jonas Kwiedor vom 2026-12-26. Bei einem Zielkonflikt gewinnt der weiter oben stehende Punkt.
+Requirements from Jonas Kwiedor, 2026-12-26. When goals conflict, the one listed higher wins.
 
-## Grundsätze
+## Principles
 
-1. **Einfachheit zuerst.** Jeder soll `gitte` bedienen können, auch ohne Git-Vorwissen. Wenige Tasten, klare Wörter in der Fußzeile, eine Hauptansicht, keine rohe Git-Ausgabe. Optisches Vorbild ist GitKraken. Eine Funktion, die die Bedienung komplizierter macht, kommt nicht hinein oder hinter die Aktionspalette.
-2. **Keine Dritttools.** `gitte` braucht zur Laufzeit nur `git`. Kein `glab`, `gh`, `less`, `delta` oder ein anderes Programm. GitLab und GitHub werden über ihre HTTP-API angesprochen.
-3. **Rex nutzen, aber nicht voraussetzen.** Läuft Rex, öffnet `gitte` Splits und Floating Panes und meldet seinen Status. Ohne Rex funktioniert alles im selben Terminal.
-4. **Sehr kleine Terminals.** Jede Ansicht muss auf dem iPhone und in sehr kleinen Panes bedienbar sein, auch per Tipp. Geprüft wird bis 27 Spalten mal 20 Zeilen, die Untergrenze im Code ist 16 mal 5.
-5. **Agenten.** Agenten können dem Menschen Änderungen zeigen, und `gitte` soll von außen steuerbar werden.
-6. **GitLab und GitHub.** Was die Remotes über einen Branch wissen, soll sichtbar sein.
+1. **Simplicity first.** Anyone should be able to use `gitte`, even without prior Git knowledge. Few keys, clear words in the footer, one main view, no raw Git output. The visual model is GitKraken. A feature that makes the tool harder to use does not go in, or it goes behind the action palette.
+2. **No third-party tools.** At runtime `gitte` needs only `git`. No `glab`, `gh`, `less`, `delta` or any other program. GitLab and GitHub are reached through their HTTP API.
+3. **Use Rex, but do not require it.** When Rex is running, `gitte` opens splits and floating panes and reports its status. Without Rex everything works in the same terminal.
+4. **Very small terminals.** Every view must be usable on the iPhone and in very small panes, also by tap. Tested down to 27 columns by 20 rows; the lower limit in the code is 16 by 5.
+5. **Agents.** Agents can show the person their changes, and `gitte` is meant to become controllable from outside.
+6. **GitLab and GitHub.** What the remotes know about a branch should be visible.
 
-## Lücken anderer Tools
+## Gaps in other tools
 
-Stand 2026-12-26, aus READMEs und Dokumentation von lazygit, gitui, tig, mdiff, tuicr, turboreview, opentree, pando, agent-manager, gitpane, keifu und lazyworktree. Nicht selbst ausprobiert.
+As of 2026-12-26, from the READMEs and documentation of lazygit, gitui, tig, mdiff, tuicr, turboreview, opentree, pando, agent-manager, gitpane, keifu and lazyworktree. Not tried out hands-on.
 
-| Lücke | In gitte |
+| Gap | In gitte |
 |---|---|
-| Graph und Agenten-Review nie im selben Tool | Graph und Diff-Ansicht vorhanden, Kommentare fehlen |
-| Agenten-Tools können kaum Git (Rebase, Stash, Push) | fehlt |
-| Worktree-Status zeigt fast nur gitpane | vorhanden |
-| Rückkanal zum Agenten meist nur über die Zwischenablage | fehlt |
-| lazygit, gitui und tig sind nicht von außen steuerbar | Befehle mit `--json`, dazu `reload` und `select` für ein laufendes `gitte` |
-| GitLab-MR und Pipeline-Status zeigt kein Git-Client | fehlt |
-| kein Agenten-Tool äußert sich zu kleinen Terminals | vorhanden |
-| Agenten-Dashboards verlangen tmux | Rex optional |
+| Graph and agent review never in the same tool | Graph and diff view exist, comments are missing |
+| Agent tools can hardly do Git (rebase, stash, push) | missing |
+| No Git client shows the worktree status | present |
+| Hardly any way back to the agent, mostly just the clipboard | missing |
+| lazygit, gitui and tig cannot be controlled from outside | commands with `--json`, plus `reload` and `select` for a running gitte |
+| No GitLab merge request or pipeline status in any Git client | missing |
+| No agent tool addresses small terminals | present |
+| Agent dashboards require tmux | Rex is optional |
 
-## Vergleich in kleinen Terminals
+## Comparison in small terminals
 
-Am 2026-12-26 mit den Demodaten aus `scripts/demo.sh` in Rex-Panes mit 171, 44 und 26 Spalten ausprobiert: `gitte` und lazygit 0.68.0. Die übrigen Angaben stammen aus READMEs und Issue-Trackern.
+Tried on 2026-12-26 with the demo data from `scripts/demo.sh` in Rex panes at 171, 44 and 26 columns: `gitte` and lazygit 0.68.0. The other statements come from READMEs and issue trackers.
 
-- **lazygit** behält bei 44 und 26 Spalten seine fünf Felder nebeneinander mit dem Diff. Die Felder sind dann 7 bis 13 Zeichen breit, Branch- und Dateinamen sind abgeschnitten, der Diff zeigt rohe Git-Zeilen. Sein Hochformat greift erst ab 46 Zeilen Höhe. Es hat rund 340 Tastenbelegungen, und Groß- und Kleinschreibung trennt harmlose von zerstörenden Aktionen.
-- **gitui** hat keinen Graph. **tig** und **serie** sind zum Lesen gedacht, serie zeichnet den Graph als Bild.
-- **keifu** kommt dem Ziel am nächsten: Graph, antippbare Hinweise in der Statuszeile, Labels als `main ↔ origin +1` zusammengefasst. Die kleinste gezeigte Breite ist 54 Spalten, und es lädt höchstens 500 Commits.
-- **GitKraken** zeigt die offenen Änderungen als oberste Zeile im Graph und den Stash als einen einzelnen Knoten.
-- Kein Tool nennt oder prüft eine Breite unter 54 Spalten, und keines kann Änderungen am Arbeitsverzeichnis rückgängig machen.
+- **lazygit** keeps its five boxes next to each other with the diff at 44 and 26 columns. The boxes are then 7 to 13 characters wide, branch and file names are cut off, and the diff shows raw Git lines. Its portrait layout only starts at 46 rows. It has about 340 key bindings, and upper and lower case separate harmless from destructive actions.
+- **gitui** has no graph. **tig** and **serie** are meant for reading; serie draws the graph as an image.
+- **keifu** comes closest to the goal: graph, tappable hints in the status line, labels combined as `main ↔ origin +1`. The smallest width shown is 54 columns, and it loads at most 500 commits.
+- **GitKraken** shows the uncommitted changes as the top row of the graph and a stash as a single node.
+- No tool mentions or tests a width below 54 columns, and none can undo changes to the working directory.
 
-Daraus folgt für `gitte`:
+What follows for `gitte`:
 
-- Die offenen Änderungen stehen als oberste Zeile im Graph und sind beim Start ausgewählt. Wer `gitte` öffnet, sieht zuerst, was geändert wurde.
-- Ein Stash ist ein einzelner Eintrag mit dem Label `stash`, nicht die zwei Commits, die Git dafür anlegt.
-- Unter 60 Spalten belegt ein Commit zwei Zeilen: oben der Betreff, darunter Labels und Alter. In einer Zeile waren die Labels nicht mehr lesbar (`featu…`, `origi…`).
-- Zerstörende Aktionen brauchen eine Rückfrage in ganzen Wörtern und dürfen nie nur einen Tastendruck entfernt sein. Das gilt, sobald es schreibende Aktionen gibt.
+- The uncommitted changes are the top row of the graph and selected at startup. Whoever opens `gitte` sees first what has changed.
+- A stash is a single entry labelled `stash`, not the two commits Git creates for it.
+- Below 60 columns a commit takes two rows: subject on top, labels and age below. On one row the labels were no longer readable (`featu…`, `origi…`).
+- Destructive actions need a confirmation in full words and must never be just one key press away. This applies as soon as writing actions exist.
 
-## Reihenfolge
+## Order
 
-1. Remote-Status am Branch über die HTTP-API von GitLab und GitHub
-2. Schreibende Git-Aktionen. Seit 2026-12-26 gibt es Commit mit Auswahl einzelner Dateien, letzten Commit korrigieren, Push, Fetch, Pull und Merge mit Konfliktanzeige, Branch wechseln, anlegen, mergen und löschen, Stash sowie Verwerfen. Bewusst nicht geplant (Entscheidung mit Jonas Kwiedor, 2026-12-26): Rebase mit Umsortieren, Cherry-Pick, Tags anlegen, Bisect, Submodule, Auswahl einzelner Zeilen.
-3. Steuerung von außen: Befehle ohne Oberfläche mit `--json` sowie `reload` und `select` für ein laufendes `gitte` gibt es seit 2026-12-26, siehe `docs/architecture.md`. Offen: Diff, Branch-Liste und Commit-Dialog von außen öffnen.
-4. Review-Kommentare mit Rückkanal zum Agenten
+1. Remote status on the branch through the HTTP API of GitLab and GitHub
+2. Writing Git actions. As of 2026-12-26 there are commit with selection of individual files, amend the last commit, push, fetch, pull and merge with conflict display, switch, create, merge and delete branches, stash, and discard. Deliberately not planned (decision with Jonas Kwiedor, 2026-12-26): rebase with reordering, cherry-pick, creating tags, bisect, submodules, selection of individual lines.
+3. Control from outside: commands without an interface with `--json`, plus `reload` and `select` for a running gitte, exist since 2026-12-26, see `docs/architecture.md`. Open: opening the diff, the branch list and the commit dialog from outside.
+4. Review comments with a way back to the agent

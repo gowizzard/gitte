@@ -1,41 +1,41 @@
 # Rex
 
-Geprüft am 2026-12-26 mit Rex Server 1.0.1 auf macOS.
+Verified on 2026-12-26 with Rex Server 1.0.1 on macOS.
 
-## Erkennung
+## Detection
 
-`gitte` läuft in Rex, wenn `REX_BLOCK` gesetzt ist. Der Wert ist die ID des eigenen Panes und dient als Anker für Splits.
+`gitte` runs in Rex when `REX_BLOCK` is set. The value is the ID of its own pane and serves as the anchor for splits.
 
-## Diff öffnen
+## Opening the diff
 
-- **Split:** `rex split --block <REX_BLOCK> --split right --ratio 55 --cwd <repo> --label <text> --json -- <command>`. Die Antwort enthält `block_ids`, die erste ist der neue Pane.
-- **Floating Pane:** `rex api call session.new_layer` mit `session_id` und `window_id` aus `rex whoami --json`, `bounds` als `[x, y, w, h]` in Anteilen des Fensters und einem `layout.block` mit `flavor` `com.superlogical.terminal.shell` und `options` `cwd` und `command`.
-- **Schließen:** `rex block close <id>`. `gitte` merkt sich den zuletzt geöffneten Pane, schließt ihn vor dem nächsten und beim Beenden.
-- Das Kommando im neuen Pane ist `gitte show --here <revision>`, also `gitte` selbst. Der Pane schließt sich, sobald die Diff-Ansicht mit `q` beendet wird. Den Pfad zum eigenen Programm liefert `std.process.executablePathAlloc`.
+- **Split:** `rex split --block <REX_BLOCK> --split right --ratio 55 --cwd <repo> --label <text> --json -- <command>`. The response contains `block_ids`; the first one is the new pane.
+- **Floating pane:** `rex api call session.new_layer` with `session_id` and `window_id` from `rex whoami --json`, `bounds` as `[x, y, w, h]` in fractions of the window, and a `layout.block` with `flavor` `com.superlogical.terminal.shell` and the `options` `cwd` and `command`.
+- **Closing:** `rex block close <id>`. `gitte` remembers the pane it opened last, closes it before the next one and on exit.
+- The command in the new pane is `gitte show --here <revision>`, that is `gitte` itself. The pane closes as soon as the diff view is quit with `q`. The path to its own executable comes from `std.process.executablePathAlloc`.
 
 ## gitte show
 
-- Das Floating Pane trägt das Label `gitte show: <Revision>`. Jeder Aufruf ist ein eigener Prozess, deshalb sucht er vor dem Öffnen über `rex block list --json` nach Panes mit diesem Label und schließt sie.
-- Die Revision wird vorher mit `git rev-parse --verify` geprüft. Sonst meldet der Befehl Erfolg, obwohl im Pane nur ein Git-Fehler steht.
-- Ohne `--here` öffnet der Befehl in Rex das Floating Pane und kehrt zurück. Mit `--here` zeigt er den Diff im eigenen Terminal.
+- The floating pane has the label `gitte show: <revision>`. Every call is a separate process, so before opening it searches `rex block list --json` for panes with this label and closes them.
+- The revision is verified beforehand with `git rev-parse --verify`. Otherwise the command would report success although the pane only shows a Git error.
+- Without `--here` the command opens the floating pane in Rex and returns. With `--here` it shows the diff in its own terminal.
 
-## Maus
+## Mouse
 
-Rex meldet Mauspositionen in Pixeln (SGR-Pixel-Modus). Wer Klicks mit `rex send` simuliert, muss Pixel schicken, nicht Zellen. Die Zellgröße liefert `rex block call -b <id> size`.
+Rex reports mouse positions in pixels (SGR pixel mode). Whoever simulates clicks with `rex send` has to send pixels, not cells. The cell size comes from `rex block call -b <id> size`.
 
 ## Status
 
-libvaxis meldet über das Program Status Protocol (OSC 7501) `working` beim Laden und `idle` danach, wenn das Terminal das Protokoll beantwortet.
+libvaxis reports `working` while loading and `idle` afterwards through the Program Status Protocol (OSC 7501), if the terminal answers the protocol.
 
-## Block-Plugins
+## Block plugins
 
-Block-Plugins (`rex.plugin`, `rex.block_type`) gibt es erst ab Server 1.1.0-preview.1. Sie sind laut Changelog experimentell und nicht dokumentiert. `gitte` nutzt sie nicht, siehe `docs/decisions/2026-12-26-standalone-tool-in-zig.md`.
+Block plugins (`rex.plugin`, `rex.block_type`) only exist from Server 1.1.0-preview.1 on. According to the changelog they are experimental and undocumented. `gitte` does not use them, see `docs/decisions/2026-12-26-standalone-tool-in-zig.md`.
 
-## Vorsicht beim Testen
+## Caution when testing
 
-`rex send-key` und `rex capture` ohne gültige Block-ID treffen den eigenen Pane. Eine leere Variable schickt die Tasten also in die laufende Agenten-Sitzung. Vor jedem Aufruf prüfen, dass die ID mit `block:` beginnt. In zsh ist `float` ein eingebauter Befehl und taugt nicht als Funktionsname.
+`rex send-key` and `rex capture` without a valid block ID hit the pane you are in. An empty variable therefore sends the keys into the running agent session. Before every call, check that the ID starts with `block:`. In zsh `float` is a builtin command and cannot be used as a function name.
 
-## Testen
+## Testing
 
 ```sh
 rex split --json --focus=false --split=below --keep-open -c <repo> -- zig-out/bin/gitte
@@ -43,4 +43,4 @@ rex send-key -b <id> j j enter
 rex capture -b <id> --trim
 ```
 
-Für die schmale Ansicht einen Floating Pane mit `bounds` von etwa `[0.8, 0.02, 0.17, 0.7]` öffnen und die Breite mit `rex block call -b <id> size` prüfen.
+For the narrow view, open a floating pane with `bounds` of about `[0.8, 0.02, 0.17, 0.7]` and check the width with `rex block call -b <id> size`.

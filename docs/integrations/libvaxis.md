@@ -1,10 +1,10 @@
-# libvaxis und Zig 0.17
+# libvaxis and Zig 0.17
 
-Geprüft am 2026-12-26 mit Zig 0.17.1 und libvaxis 0.6.0 (Commit `57da78d`).
+Verified on 2026-12-26 with Zig 0.17.1 and libvaxis 0.6.0 (commit `57da78d`).
 
-- **Abhängigkeiten liegen als Archiv im Cache.** Zig 0.17 entpackt sie beim Bauen nach `zig-pkg/` im Projekt. Der Ordner ist in `.gitignore`. Zum Nachlesen der API dort oder im Archiv unter `~/.cache/zig/p/` suchen.
-- **Die Schleife übersetzt Mausereignisse schon.** `vaxis.Loop` ruft `translateMouse` selbst auf. Ein zweiter Aufruf läuft im Pixel-Modus in eine Assertion und beendet das Programm.
-- **`std.Io.File.Writer.init` schreibt positionsbezogen.** Ist stdout eine Datei, überschreibt jeder Prozess ab Position 0. Für Ausgaben `initStreaming` verwenden, sonst gehen Meldungen verloren, wenn ein Agent die Ausgabe in eine Datei umleitet.
-- **Zellen speichern nur Verweise auf Text.** `Window.print` mit `commit = false` misst nur, wie viele Zeilen ein umbrochener Text braucht.
-- **Erste Größe:** `loop.start()` schickt selbst ein `winsize`-Ereignis, ein eigener Aufruf von `resize` beim Start ist nicht nötig.
-- **Umbenannte Funktionen in `std.mem`:** `find`, `findScalar`, `cut`, `cutPrefix`, `cutSuffix`, `trimStart`, `trimEnd` statt der früheren `indexOf`- und `trimLeft`-Namen.
+- **Dependencies are stored as archives in the cache.** Zig 0.17 unpacks them into `zig-pkg/` in the project at build time. The folder is in `.gitignore`. To look up the API, search there or in the archive under `~/.cache/zig/p/`.
+- **The loop already translates mouse events.** `vaxis.Loop` calls `translateMouse` itself. A second call runs into an assertion in pixel mode and terminates the program.
+- **`std.Io.File.Writer.init` writes positionally.** If stdout is a file, every process overwrites from position 0. Use `initStreaming` for output, otherwise messages are lost when an agent redirects the output into a file.
+- **Cells only store references to the text.** `Window.print` with `commit = false` only measures how many rows a wrapped text needs.
+- **Initial size:** `loop.start()` sends a `winsize` event itself, so calling `resize` at startup is not necessary.
+- **Renamed functions in `std.mem`:** `find`, `findScalar`, `cut`, `cutPrefix`, `cutSuffix`, `trimStart`, `trimEnd` instead of the former `indexOf` and `trimLeft` names.

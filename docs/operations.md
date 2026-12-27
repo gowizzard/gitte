@@ -1,18 +1,18 @@
-# Betrieb
+# Operations
 
-## Release veröffentlichen
+## Publishing a release
 
-1. Version in `build.zig.zon` erhöhen, committen und pushen. `gitte --version` liest sie beim Bauen von dort.
-2. Auf GitHub ein Release mit dem Tag `v<version>` anlegen und veröffentlichen.
-3. Der Workflow `.github/workflows/release.yml` prüft, dass Tag und Version übereinstimmen, führt die Tests aus, baut mit `scripts/package.sh` die Archive für macOS und Linux (jeweils ARM64 und x86_64), hängt sie mit `checksums.txt` an das Release und schreibt die Release Notes mit git-cliff aus den Commits (`cliff.toml`).
-4. Ist das Secret `HOMEBREW_TAP_TOKEN` gesetzt und das Release kein Pre-Release, schreibt der Workflow die Formel aus `scripts/formula.sh` nach `Formula/gitte.rb` im Repository `gowizzard/homebrew-tap`. Ohne Secret gibt er eine Warnung aus und lässt das Tap unverändert.
+1. Bump the version in `build.zig.zon`, commit and push. `gitte --version` reads it from there at build time.
+2. Create and publish a release on GitHub with the tag `v<version>`.
+3. The workflow `.github/workflows/release.yml` checks that tag and version match, runs the tests, builds the archives for macOS and Linux (ARM64 and x86_64 each) with `scripts/package.sh`, attaches them to the release together with `checksums.txt`, and writes the release notes from the commits with git-cliff (`cliff.toml`).
+4. If the secret `HOMEBREW_TAP_TOKEN` is set and the release is not a pre-release, the workflow writes the formula from `scripts/formula.sh` to `Formula/gitte.rb` in the repository `gowizzard/homebrew-tap`. Without the secret it prints a warning and leaves the tap unchanged.
 
-`scripts/package.sh` läuft auch lokal und legt alles unter `dist/` ab. Die Linux-Binärdateien sind statisch gegen musl gelinkt und laufen ohne weitere Bibliotheken.
+`scripts/package.sh` also runs locally and puts everything under `dist/`. The Linux binaries are statically linked against musl and run without further libraries.
 
-## Einmalige Einrichtung für Homebrew
+## One-time setup for Homebrew
 
-- Repository `gowizzard/homebrew-tap` öffentlich anlegen. Der Name muss mit `homebrew-` beginnen, damit `brew install gowizzard/tap/gitte` funktioniert.
-- Ein Fine-grained Token mit Schreibrecht auf den Inhalt nur dieses Repositorys erzeugen und in `gowizzard/gitte` als Secret `HOMEBREW_TAP_TOKEN` in der Umgebung `release` hinterlegen.
-- Die Release-Archive lassen sich nur laden, wenn `gowizzard/gitte` öffentlich ist.
+- Create the repository `gowizzard/homebrew-tap` as public. The name must start with `homebrew-` so that `brew install gowizzard/tap/gitte` works.
+- Create a fine-grained token with write access to the contents of only that repository and store it in `gowizzard/gitte` as the secret `HOMEBREW_TAP_TOKEN` in the environment `release`.
+- The release archives can only be downloaded while `gowizzard/gitte` is public.
 
-Nicht geprüft: Der Workflow ist bis zum ersten Release noch nie auf GitHub gelaufen. Lokal geprüft sind `scripts/package.sh`, `scripts/formula.sh` und die Syntax der Formel (2026-12-26).
+Not verified: the workflow has never run on GitHub before the first release. Verified locally are `scripts/package.sh`, `scripts/formula.sh` and the syntax of the formula (2026-12-26).

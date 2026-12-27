@@ -1,134 +1,119 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/gitte-white.svg">
-    <img src="docs/images/gitte-black.svg" width="128" alt="gitte">
+    <img src="docs/images/gitte-black.svg" width="128" alt="Gitte">
   </picture>
 </p>
 
-<h1 align="center">gitte</h1>
+<h1 align="center">Gitte</h1>
 
 <p align="center">A simple Git client for the terminal.</p>
 
-`gitte` ist ein Git-Client für das Terminal, der ohne Git-Vorwissen bedienbar sein soll. Er zeigt den Commit-Graph mit farbigen Linien, ganz oben die Änderungen, die noch nicht committet sind, und kann committen, pushen und pullen. Jede Aktion geht mit der Tastatur, der Maus oder dem Finger, auch in sehr kleinen Terminals wie [Rex](https://www.superlogical.com/rex/docs/what-is-rex) auf dem iPhone. Außer `git` braucht `gitte` kein weiteres Programm.
+`gitte` is a Git client for the terminal that is meant to be usable without prior Git knowledge. It shows the commit graph with colored lines, lists the uncommitted changes at the top, and can commit, push and pull. Every action works with the keyboard, the mouse or a finger, including in very small terminals such as [Rex](https://www.superlogical.com/rex/docs/what-is-rex) on the iPhone. `gitte` needs no program other than `git`.
 
 ## Installation
 
-Du brauchst Zig 0.17.1 und Git.
+You need Zig 0.17.1 and Git.
 
 ```sh
 zig build -Doptimize=ReleaseSafe
 rm -f ~/.local/bin/gitte && cp zig-out/bin/gitte ~/.local/bin/gitte
 ```
 
-Die alte Datei erst löschen und dann kopieren. Überschreibt man sie nur, beendet macOS das Programm beim Start mit Signal 9.
+Delete the old file first and then copy. If you only overwrite it, macOS kills the program at startup with signal 9.
 
-## Verwendung
+## Usage
 
 ```sh
 gitte [PATH]
 ```
 
-Ohne `PATH` nimmt `gitte` das Repository des aktuellen Verzeichnisses. Beim Start ist die Zeile mit den offenen Änderungen ausgewählt, daneben stehen die betroffenen Dateien.
+Without `PATH`, `gitte` uses the repository of the current directory. At startup the row with the uncommitted changes is selected, with the affected files listed next to it.
 
-### Ansehen
+### Viewing
 
-| Taste | Wirkung |
+| Key | Action |
 |---|---|
-| `↑` `↓` oder `j` `k` | Auswahl bewegen |
-| `g` `G`, `Bild↑` `Bild↓` | zum Anfang, zum Ende, seitenweise |
-| `Enter` | den Diff des gewählten Eintrags öffnen |
-| `→` `←` | in die Dateiliste rechts wechseln und zurück, `Enter` öffnet dort den Diff der gewählten Datei |
-| `Tab` | die Liste der Worktrees und Branches auf- und zuklappen, auch per Klick auf den Branch-Namen im Kopf. `Enter` springt dort zum Commit und schließt sie |
-| `r` | neu laden |
-| `q` | beenden |
+| `↑` `↓` or `j` `k` | Move the selection |
+| `g` `G`, `PgUp` `PgDn` | Jump to the start or end, or move by page |
+| `Enter` | Open the diff of the selected entry |
+| `→` `←` | Switch to the file list on the right and back; `Enter` there opens the diff of the selected file |
+| `Tab` | Expand and collapse the list of worktrees and branches, also by clicking the branch name in the header; `Enter` there jumps to the commit and closes the list |
+| `r` | Reload |
+| `q` | Quit |
 
-Die Diff-Ansicht zeigt eine Datei zur Zeit mit Zeilennummern, auf breiten Bildschirmen daneben den Commit und die Liste der geänderten Dateien. `↑` und `↓` blättern, `←` und `→` wechseln die Datei, `q` schließt die Ansicht.
+### Committing, pushing, pulling
 
-In Rex öffnet sich der Diff als Floating Pane über `gitte`. Außerhalb von Rex erscheint er im selben Terminal.
-
-### Committen, pushen, pullen
-
-| Taste | Wirkung |
+| Key | Action |
 |---|---|
-| `c` | alle offenen Änderungen committen |
-| `p` | den aktuellen Branch pushen |
-| `u` | pullen |
-| `e` | den letzten Commit korrigieren, solange er nicht gepusht ist |
-| `z` | offene Änderungen beiseitelegen, auf einem Stash: ihn zurückholen |
-| `r` | vom Remote holen und neu laden |
+| `c` | Commit all uncommitted changes |
+| `p` | Push the current branch |
+| `u` | Pull |
+| `e` | Amend the last commit, as long as it has not been pushed |
+| `z` | Stash the uncommitted changes, or on a stash: restore it |
+| `r` | Fetch from the remote and reload |
 
-- **Commit:** `c` öffnet unten eine Leiste für die Nachricht, `gitte` startet dafür keinen Editor. Ohne Auswahl enthält der Commit alle offenen Änderungen, auch neue Dateien. Hooks und Signaturen gelten wie in der Shell.
-- **Dateien auswählen:** In der Dateiliste der offenen Änderungen hat jede Datei ein Häkchen. Ein Tipp auf das Häkchen oder die Leertaste nimmt sie aus dem Commit heraus (`○`) oder wieder hinein (`✓`). Abgewählte Dateien bleiben unverändert liegen. Nach dem Commit sind wieder alle ausgewählt.
-- **Push:** legt beim ersten Mal den Branch auf dem Remote an und überschreibt dort nie etwas.
-- **Pull:** Lässt sich dein Branch ohne Merge vorspulen, passiert das sofort. Haben beide Seiten neue Commits, fragt `gitte`, ob es mergen soll.
-- **Konflikte:** Hält der Merge an, steht das rot im Kopf, und die betroffenen Dateien tragen ein `!`. Du oder ein Agent behebt sie in den Dateien, `gitte` erkennt das an den verschwundenen Konfliktmarkern. Danach schließt `c` den Merge ab. `a` bricht ihn ab und stellt den Stand vor dem Pull wieder her.
-
-- **Letzten Commit korrigieren:** `e` öffnet die Nachricht des letzten Commits zum Ändern. Offene Änderungen kommen mit hinein, abgewählte Dateien nicht. Ist der Commit schon gepusht, lehnt `gitte` das ab.
-- **Stash:** `z` legt alle offenen Änderungen beiseite, auch neue Dateien, auf Wunsch mit Namen. Stashes stehen im Graph; `z` auf einem Stash holt ihn zurück und entfernt ihn, `x` löscht ihn.
-- **Aktualität:** Beim Start holt `gitte` im Hintergrund vom Remote, damit `↓` stimmt. Dabei fragt es nie nach einem Passwort; klappt es nicht, bleibt die Anzeige beim letzten Stand.
+- **Commit:** `c` opens a bar at the bottom for the message; `gitte` does not start an editor. With nothing deselected, the commit contains all uncommitted changes, including new files. Hooks and signing work as in the shell.
+- **Selecting files:** In the file list of the uncommitted changes, every file has a checkmark. Clicking the checkmark or pressing the space bar excludes the file from the commit (`○`) or includes it again (`✓`). Deselected files are left untouched. After the commit, everything is selected again.
+- **Push:** creates the branch on the remote on the first push and never overwrites anything there.
+- **Pull:** If your branch can be fast-forwarded without a merge, that happens immediately. If both sides have new commits, `gitte` asks whether to merge.
+- **Conflicts:** If the merge stops, the header shows it in red and the affected files are marked with `!`. You or an agent resolve them in the files; `gitte` detects that the conflict markers are gone. Then `c` completes the merge. `a` aborts it and restores the state before the pull.
 
 ### Branches
 
-| Taste | Wirkung |
+| Key | Action |
 |---|---|
-| `s` | zum Branch des ausgewählten Commits oder Listeneintrags wechseln |
-| `m` | diesen Branch in den aktuellen mergen |
-| `x` | diesen Branch lokal löschen |
-| `n` | neuen Branch am ausgewählten Commit anlegen und dorthin wechseln |
+| `s` | Switch to the branch of the selected commit or list entry |
+| `m` | Merge this branch into the current one |
+| `x` | Delete this branch locally |
+| `n` | Create a new branch at the selected commit and switch to it |
 
-Mit Maus oder Finger: Die Fußzeile zeigt zur ausgewählten Zeile die möglichen Aktionen und lässt sich anklicken. Im schmalen Pane sind es Knöpfe an der Karte. `+ New branch` steht oben in der Branch-Liste. Löschen geht nur, wenn die Commits des Branches noch woanders liegen, der Branch auf dem Remote bleibt bestehen. Ein Branch, den es nur auf dem Remote gibt, wird beim Wechseln lokal angelegt. Offene Änderungen kommen mit, solange der Wechsel sie nicht überschreiben würde.
+With mouse or finger: The footer shows the actions available for the selected row and is clickable. In a narrow pane these are buttons on the card. `+ New branch` is at the top of the branch list. Deleting only works if the branch's commits also exist elsewhere; the branch on the remote is kept. A branch that exists only on the remote is created locally when you switch to it. Uncommitted changes come along as long as the switch would not overwrite them.
 
-### Änderungen verwerfen
+### Mouse, touch and small terminals
 
-`x` in der Dateiliste der offenen Änderungen oder ein Tipp auf das `✕` am Zeilenende verwirft die Änderungen dieser Datei. Eine geänderte oder gelöschte Datei geht auf den letzten Commit zurück, eine neue Datei wird gelöscht. Das lässt sich nicht rückgängig machen, deshalb fragt `gitte` vorher nach.
+Click to select, the mouse wheel scrolls, the hints in the footer are buttons, and clicking a file opens its diff.
 
-Fragt Git nach einem Passwort, schlägt die Aktion fehl. Die Zugangsdaten müssen aus dem SSH-Agenten oder einem Credential Helper kommen.
+Below 84 columns `gitte` switches to a narrow view. It shows the graph with a card for the selected entry below it, in two lines per commit below 60 columns, and the footer consists of tappable words such as `diff`, `commit`, `pull` and `branches`. A second tap on the selected entry also opens the diff. This works down to about 27 columns.
 
-### Maus, Finger und kleine Terminals
-
-Klick wählt aus, das Mausrad blättert, die Hinweise in der Fußzeile sind Knöpfe, und ein Klick auf eine Datei öffnet ihren Diff.
-
-Unter 84 Spalten schaltet `gitte` in eine schmale Ansicht. Sie zeigt den Graph mit einer Karte zum gewählten Eintrag darunter, unter 60 Spalten mit zwei Zeilen je Commit, und die Fußzeile besteht aus antippbaren Wörtern wie `diff`, `commit`, `pull` und `branches`. Ein zweiter Tipp auf den gewählten Eintrag öffnet ebenfalls den Diff. Das funktioniert bis hinunter zu etwa 27 Spalten.
-
-### Änderungen anzeigen
+### Showing changes
 
 ```sh
 gitte show [REVISION] [-C PATH]
 ```
 
-| Aufruf | Zeigt |
+| Call | Shows |
 |---|---|
-| `gitte show` | die nicht committeten Änderungen, auch neue Dateien |
-| `gitte show HEAD~1` | einen Commit |
-| `gitte show main..feature` | den Unterschied zwischen zwei Ständen |
+| `gitte show` | the uncommitted changes, including new files |
+| `gitte show HEAD~1` | a commit |
+| `gitte show main..feature` | the difference between two states |
 
-In einem Rex-Pane öffnet der Befehl die Änderungen in einem Floating Pane im selben Fenster und kehrt sofort zurück. So kann ein Agent dir zeigen, was er geändert hat. Ein weiterer Aufruf ersetzt das vorige Floating Pane. Eine unbekannte Revision meldet der Befehl mit Exit-Code 1, ohne etwas zu öffnen. Außerhalb von Rex zeigt er sie im selben Terminal, und wenn die Ausgabe umgeleitet ist, gibt er den Patch als Text aus.
+In a Rex pane the command opens the changes in a floating pane in the same window and returns immediately, so an agent can show you what it changed. Another call replaces the previous floating pane. For an unknown revision the command exits with code 1 without opening anything. Outside Rex it shows the changes in the same terminal, and prints the patch as text when the output is redirected.
 
-### Befehle für Agenten und Skripte
+### Commands for agents and scripts
 
-Alles, was die Oberfläche kann, gibt es auch als Befehl ohne Oberfläche. So arbeitet ein Agent direkt mit `gitte`, ohne ein Pane zu öffnen.
+Everything the interface can do is also available as a command without the interface, so an agent can work with `gitte` directly without opening a pane.
 
-| Befehl | Wirkung |
+| Command | Effect |
 |---|---|
-| `gitte status` | Branch, Abstand zum Remote und offene Änderungen |
-| `gitte log [-n N]` | die neuesten Commits aller Branches, ohne `-n` 20 |
-| `gitte branches` | Worktrees, Branches und Branches, die es nur auf dem Remote gibt |
-| `gitte diff [REVISION]` | Änderungen als Patch, mit `--json` als Liste der Dateien |
-| `gitte commit -m MESSAGE [PATH...]` | alle offenen Änderungen committen, mit `PATH` nur diese Dateien |
-| `gitte push` | den aktuellen Branch pushen |
-| `gitte pull [--merge]` | pullen, mit `--merge` auch wenn beide Seiten neue Commits haben |
-| `gitte switch BRANCH` | zu einem Branch wechseln, mit `-c` einen neuen anlegen |
-| `gitte discard PATH...` | die Änderungen dieser Dateien verwerfen |
-| `gitte abort` | einen Merge abbrechen, der an Konflikten angehalten hat |
-| `gitte merge BRANCH` | einen Branch in den aktuellen mergen |
-| `gitte delete BRANCH` | einen lokalen Branch löschen |
-| `gitte stash`, `gitte stash apply [INDEX]`, `gitte stash drop INDEX` | Änderungen beiseitelegen, zurückholen, löschen |
-| `gitte commit --amend [-m MESSAGE]` | den letzten Commit korrigieren |
-| `gitte fetch` | vom Remote holen, ohne etwas zu ändern |
-| `gitte reload` | jedes offene `gitte` für dieses Repository lädt neu |
-| `gitte select REVISION` | jedes offene `gitte` wählt diesen Commit aus |
+| `gitte status` | Branch, distance to the remote and uncommitted changes |
+| `gitte log [-n N]` | The latest commits of all branches, 20 without `-n` |
+| `gitte branches` | Worktrees, branches and branches that exist only on the remote |
+| `gitte diff [REVISION]` | Changes as a patch, with `--json` as a list of files |
+| `gitte commit -m MESSAGE [PATH...]` | Commit all uncommitted changes, with `PATH` only these files |
+| `gitte push` | Push the current branch |
+| `gitte pull [--merge]` | Pull, with `--merge` even when both sides have new commits |
+| `gitte switch BRANCH` | Switch to a branch, with `-c` create a new one |
+| `gitte merge BRANCH` | Merge a branch into the current one |
+| `gitte delete BRANCH` | Delete a local branch |
+| `gitte stash`, `gitte stash apply [INDEX]`, `gitte stash drop INDEX` | Stash changes, restore them, delete a stash |
+| `gitte discard PATH...` | Discard the changes to these files |
+| `gitte abort` | Abort a merge that stopped on conflicts |
+| `gitte fetch` | Fetch from the remote without changing anything |
+| `gitte reload` | Every open `gitte` for this repository reloads |
+| `gitte select REVISION` | Every open `gitte` selects this commit |
 
-Jeder Befehl nimmt `-C PATH`, `--json` und `--help`. Ohne `--json` ist die Ausgabe für Menschen gedacht. Schlägt ein Befehl fehl, endet er mit Exit-Code 1: ohne `--json` steht der Grund auf stderr, mit `--json` auf stdout.
+Every command accepts `-C PATH`, `--json` and `--help`. Without `--json` the output is meant for people. If a command fails, it exits with code 1: without `--json` the reason goes to stderr, with `--json` to stdout.
 
 ```sh
 gitte status --json
@@ -142,11 +127,9 @@ gitte commit -m "fix: round totals to cents" --json
 }
 ```
 
-Ein offenes `gitte` lädt nach `gitte commit`, `gitte push` und `gitte pull` von selbst neu. Mit `gitte select` zeigt ein Agent dir im Graph, welchen Commit er meint.
+An open `gitte` reloads on its own after `gitte commit`, `gitte push` and `gitte pull`. With `gitte select` an agent can show you in the graph which commit it means.
 
-`gitte show` bleibt der Befehl, mit dem ein Agent einem Menschen etwas zeigt. `gitte diff` ist der, mit dem er selbst liest.
-
-## Entwicklung
+## Development
 
 ```sh
 zig build
@@ -154,49 +137,49 @@ zig build test
 zig build run -- /path/to/repository
 ```
 
-Das Programm liegt danach unter `zig-out/bin/gitte`. Regeln und Aufbau stehen in `AGENTS.md` und unter `docs/`.
+The program is then at `zig-out/bin/gitte`. Rules and structure are in `AGENTS.md` and under `docs/`.
 
-### Demodaten
+### Demo data
 
 ```sh
 scripts/demo.sh
 zig-out/bin/gitte /tmp/gitte-demo/shop
 ```
 
-Das Skript legt unter `/tmp/gitte-demo` einen kleinen Shop mit erfundenen Autoren an. Ein anderes Ziel nimmt es als Argument. Ein erneuter Aufruf löscht den Ordner und baut alles neu auf, so ist nach jedem Test wieder der Ausgangszustand da. Einen Ordner, den es nicht selbst angelegt hat, fasst es nicht an.
+The script creates a small shop with invented authors under `/tmp/gitte-demo`. It takes a different target as an argument. Running it again deletes the directory and rebuilds everything, so the initial state is restored after every test. It does not touch a directory it did not create itself.
 
-| Ordner | Inhalt |
+| Directory | Contents |
 |---|---|
-| `shop` | Hauptrepository auf `main`, zwei Commits vor `origin`, mit sieben geänderten Dateien (vorgemerkt, bearbeitet, gelöscht), einer neuen Datei und einem Stash |
-| `shop-tax-fix` | Worktree auf `fix/tax-rounding` mit einer offenen Änderung |
-| `shop-search` | Worktree auf `feature/search`, einen Commit vor `origin`, mit einer bearbeiteten Datei |
-| `shop-wishlist` | Worktree auf `feature/wishlist` mit zwei bearbeiteten Dateien und einer neuen |
-| `shop-release` | Worktree auf `release/0.2`, ohne Änderungen |
-| `shop-v0.1` | Worktree ohne Branch auf dem Tag `v0.1.0` |
-| `origin.git` | lokales Remote, damit Push, Pull und Fetch ohne Netz funktionieren |
+| `shop` | Main repository on `main`, two commits ahead of `origin`, with seven changed files (staged, edited, deleted), one new file and a stash |
+| `shop-tax-fix` | Worktree on `fix/tax-rounding` with one uncommitted change |
+| `shop-search` | Worktree on `feature/search`, one commit ahead of `origin`, with one edited file |
+| `shop-wishlist` | Worktree on `feature/wishlist` with two edited files and one new file |
+| `shop-release` | Worktree on `release/0.2`, without changes |
+| `shop-v0.1` | Worktree with no branch, on the tag `v0.1.0` |
+| `origin.git` | Local remote, so that push, pull and fetch work without a network |
 
-Die Historie hat 45 Commits auf neun Branches mit Merges und drei Tags. Viele Commits ändern bestehende Zeilen statt nur Dateien anzulegen. Dazu kommen ein Commit mit zwölf Dateien, eine Binärdatei, eine umbenannte Datei, eine sehr lange Betreffzeile und Umlaute. `feature/coupons` liegt einen Commit vor und einen hinter `origin`, `feature/price-labels` erzeugt beim Merge in `main` einen Konflikt in `src/money.ts`, `chore/ci` und `spike/offline-cache` gibt es nur lokal, `origin/renovate/eslint-9` nur auf dem Remote. Die Zeitstempel sind relativ zum Aufruf, das Alter der Commits bleibt also gleich.
+The history has 45 commits on nine branches with merges and three tags. Many commits change existing lines instead of only creating files. There is also a commit with twelve files, a binary file, a renamed file, a very long subject line and umlauts. `feature/coupons` is one commit ahead of and one behind `origin`, `feature/price-labels` produces a conflict in `src/money.ts` when merged into `main`, and `chore/ci` and `spike/offline-cache` exist only locally, `origin/renovate/eslint-9` only on the remote. The timestamps are relative to the time of the call, so the age of the commits stays the same.
 
-Für lange Historien hängt `--commits 500` entsprechend viele ältere Commits mit gelegentlichen Merges an:
+For long histories, `--commits 500` appends that many older commits with occasional merges:
 
 ```sh
 scripts/demo.sh --commits 500
 ```
 
-## Besonderheiten
+## Limitations
 
-- Der Commit nimmt immer alles. Einzelne Dateien auswählen, Branches wechseln oder anlegen, Stash und Rückgängig gibt es noch nicht.
-- `gitte` aktualisiert sich nicht von selbst. Nach Änderungen von außen lädt `r` neu.
-- `gitte` lädt die letzten 3000 Commits über alle Branches. Ein Branch, dessen Spitze älter ist, lässt sich in der Liste der Branches auswählen, aber nicht anspringen.
-- Die Farben richten sich nach der Hintergrundfarbe, die das Terminal meldet. Meldet es keine, nimmt `gitte` ein dunkles Theme an.
+- The commit always takes everything. Selecting individual files, switching or creating branches, stash and undo are not available yet.
+- `gitte` does not refresh on its own. After changes from outside, `r` reloads.
+- `gitte` loads the latest 3000 commits across all branches. A branch whose tip is older can be selected in the branch list but not jumped to.
+- The colors follow the background color the terminal reports. If it reports none, `gitte` assumes a dark theme.
 
-## Weitere Informationen
+## More information
 
-Hier sind einige Links zu weiteren Informationen:
+Here are some links to more information:
 
-- [Rex Dokumentation](https://www.superlogical.com/rex/docs/what-is-rex)
+- [Rex documentation](https://www.superlogical.com/rex/docs/what-is-rex)
 - [libvaxis](https://github.com/rockorager/libvaxis)
 
-## Hilfe & Fragen
+## Help & questions
 
-Bei Fragen zu `gitte` kannst du dich jederzeit per Slack an Jonas Kwiedor wenden.
+If you have questions about `gitte`, you can reach Jonas Kwiedor on Slack at any time.
