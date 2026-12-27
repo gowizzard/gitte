@@ -139,6 +139,17 @@ gitte commit -m "fix: round totals to cents" --json
 
 An open `gitte` reloads on its own after `gitte commit`, `gitte push` and `gitte pull`. With `gitte select` an agent can show you in the graph which commit it means.
 
+### Skill for agents
+
+So that an agent reaches for `gitte` instead of raw `git`, the repository ships a skill in `skills/gitte/SKILL.md`. For Claude Code, install it once for all projects:
+
+```sh
+mkdir -p ~/.claude/skills/gitte
+curl -fsSL https://raw.githubusercontent.com/gowizzard/gitte/main/skills/gitte/SKILL.md -o ~/.claude/skills/gitte/SKILL.md
+```
+
+For other agents, copy the file to wherever they read skills from, or reference it in the `AGENTS.md` of your project.
+
 ## Development
 
 ```sh
