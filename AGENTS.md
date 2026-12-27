@@ -30,6 +30,6 @@ Git client for the terminal with commit graph, worktrees and branches, built for
 - `docs/integrations/rex.md`: read before changes to splits, floating panes, mouse or status
 - `docs/integrations/libvaxis.md`: read before changes to input, drawing or output
 - `docs/integrations/forges.md`: read before changes to the pipeline and merge request status, contains what GitLab and GitHub answer and which login they accept
-- `CONTRIBUTING.md`: rules for contributors, the demo data and how the README animation is recorded with `docs/demo.tape`
+- `CONTRIBUTING.md`: rules for contributors and the demo data
 - `docs/operations.md`: read before a release or changes to `.github/` and `scripts/package.sh`
 - `docs/decisions/`: decisions with reasoning

@@ -66,15 +66,6 @@ scripts/demo.sh --commits 500
 ```
 
 
-## Recording the demo
-
-The animation in the README is recorded with [VHS](https://github.com/charmbracelet/vhs) from `docs/demo.tape`:
-
-```bash
-scripts/demo.sh
-PATH="$PWD/zig-out/bin:$PATH" vhs docs/demo.tape
-```
-
 ## Code of conduct
 
 This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md). By taking part you agree to keep to it.

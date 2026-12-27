@@ -24,10 +24,6 @@ brew install gowizzard/tap/gitte
 - **Hard to break things.** Push never overwrites the remote, destructive actions ask in full words, and a stuck merge can always be aborted.
 - **Nothing to set up.** One binary, no configuration, and `git` is the only program it needs.
 
-<p align="center">
-  <img src="docs/images/demo.gif" alt="Gitte showing the commit graph, a diff, a commit and a push" width="900">
-</p>
-
 ## Installation
 
 ```bash
