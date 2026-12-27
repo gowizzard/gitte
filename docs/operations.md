@@ -15,4 +15,4 @@
 - Create a fine-grained token with write access to the contents of only that repository and store it in `gowizzard/gitte` as the secret `HOMEBREW_TAP_TOKEN` in the environment `release`.
 - The release archives can only be downloaded while `gowizzard/gitte` is public.
 
-Not verified: the workflow has never run on GitHub before the first release. Verified locally are `scripts/package.sh`, `scripts/formula.sh` and the syntax of the formula (2026-12-26).
+Verified on 2026-12-27 with the release `v0.1.0`: the workflow ran, the formula is in the tap, and `brew install gowizzard/tap/gitte` was confirmed on macOS ARM64. Not verified: installation on macOS x86_64 and on Linux.
