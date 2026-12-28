@@ -58,3 +58,11 @@ Decision with Jonas Kwiedor, 2026-12-27: Gitte may be able to do a lot, but must
 3. Control from outside: commands without an interface with `--json`, plus `reload` and `select` for a running gitte, exist since 2026-12-26, see `docs/architecture.md`. Open: opening the diff, the branch list and the commit dialog from outside.
 4. Review comments with a way back to the agent. Exist since 2026-12-27, see `docs/architecture.md`. Open: telling an agent that waits that new comments are there.
 5. A review of the whole interface from the view of a UI and UX designer. Asked for by Jonas Kwiedor on 2026-12-28 for one of the next releases, because the interface already feels like a lot in places. Nothing is decided yet.
+6. Configuration through `git config` in the namespace `gitte.*`, decided on 2026-12-28, see `docs/decisions/2026-12-28-configuration-through-git-config.md`. `gitte.forge` exists. Planned, none of them built yet and the names not final:
+
+| Switch | What it is for |
+|---|---|
+| colours, or a light and a dark theme | the most common wish for a terminal tool |
+| target branch for requests | when it is not the main branch of the remote |
+| behaviour of pull | for example always ask, or never merge |
+| diff in Rex as a floating pane or in the same window | asked for by Jonas Kwiedor before |
