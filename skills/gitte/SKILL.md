@@ -38,6 +38,7 @@ Use `git` instead for history rewriting, tags, blame, cherry-picks, remotes and 
 | `gitte diff REVISION` | The patch of a commit or a range such as `main..feature` |
 | `gitte remote --json` | Pipeline of the newest pushed commit (`passed`, `failed`, `running`, `canceled` or null) and the open merge or pull request with its `url` |
 | `gitte review --json` | The comments the person left on lines of a diff |
+| `gitte request --json` | Open a merge request on GitLab or a pull request on GitHub for the pushed branch; `--title`, `--text`, `--target BRANCH`, `--draft`. Prints the open one with `"created": false` when the branch already has it |
 
 Start with `gitte status --json`. It answers most questions in one call.
 
@@ -97,6 +98,8 @@ Also read `gitte review --json` when the person says they left comments or notes
 ## After a push
 
 `gitte remote --json` tells you whether the pipeline for the pushed commit passed. A pipeline needs a moment to start, so `"pipeline": null` right after a push means "not there yet"; ask again instead of reporting that there is none. If the command fails, the service or the login is not available: say so once and go on, do not fall back to `gh` or `glab` unless the person uses them.
+
+Open a merge or pull request with `gitte request` only when the person asks for one. Push first; the title defaults to the subject of the newest commit, so pass `--title` when the branch holds more than one commit. Give the person the `url` from the result.
 
 ## Typical flow
 

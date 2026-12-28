@@ -10,8 +10,12 @@ What `src/forge.zig` asks the two services and how they answer. Checked on 2026-
 | GitHub | pull request | `GET /repos/{owner}/{repo}/pulls?head={owner}:{branch}&state=open&per_page=1` |
 | GitLab | pipeline | `GET /api/v4/projects/{path}/pipelines?sha={sha}&per_page=1` |
 | GitLab | merge request | `GET /api/v4/projects/{path}/merge_requests?source_branch={branch}&state=opened&per_page=1` |
+| GitHub | new pull request | `POST /repos/{owner}/{repo}/pulls` with `title`, `head`, `base`, `body`, `draft` |
+| GitLab | new merge request | `POST /api/v4/projects/{path}/merge_requests` with `source_branch`, `target_branch`, `title`, `description` |
 
 The base is `https://api.github.com` for github.com, `https://{host}/api/v3` for GitHub Enterprise and `https://{host}` for GitLab. GitLab wants the project path as one percent-encoded segment (`team%2Fshop`). The token goes out as `Authorization: Bearer`, which both services accept for personal access tokens and OAuth tokens. Redirects are not followed.
+
+A new request is sent as JSON. Both services answer `201 Created` with the request. GitLab has no field for a draft in this call, a title that starts with `Draft: ` makes one.
 
 ## Findings
 
@@ -22,4 +26,7 @@ The base is `https://api.github.com` for github.com, `https://{host}/api/v3` for
 - **A repository cloned over SSH** has no HTTPS login in git at all, unless the person also stored one. Then only the environment variables help.
 - **`git credential fill`** needs its question on stdin, so it runs through `std.process.spawn` with a pipe and not through `std.process.run`, which closes stdin. With `GIT_TERMINAL_PROMPT=0` it fails instead of asking when no helper knows the host.
 
-Not checked: GitHub Enterprise, GitLab pipelines for merge requests from forks, and commit statuses of services that still use the old status API of GitHub instead of check runs.
+- **A refused request** comes back as `409` on GitLab and `422` on GitHub, with the reason in `message` (GitLab: a text, a list or a map of lists) or in `errors[].message` (GitHub), for example that a request for the branch already exists or that the branch has no new commits. gitte shows that text. Written from the documentation of both services, not from an observed answer.
+- **GitLab push options** (`git push -o merge_request.create`) would need no API call, but GitLab only acts on them when the push changes something. A branch that is already pushed gets no request that way, so gitte uses the API for both services.
+
+Not checked: creating a request against either service (as of 2026-12-28 only the unit tests, the refusal before a push and the dialog were tried), whether the login git has stored may write there, GitHub Enterprise, GitLab pipelines for merge requests from forks, and commit statuses of services that still use the old status API of GitHub instead of check runs.

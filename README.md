@@ -115,6 +115,8 @@ The footer only shows what you need all the time. Everything else is behind `mor
 
 For a repository on GitLab or GitHub the header shows, next to the branch, whether the pipeline of your newest pushed commit passed (`✓`), failed (`✕`) or still runs (`↻`), and the number of the open merge or pull request. `Y`, a click on the number or the entry under `more` copies its link.
 
+A pushed branch without a request gets the entry `open a merge request` or `open a pull request` under `more` (`o`). Gitte asks for the title, with the subject of your newest commit filled in, and creates the request into the main branch of the remote.
+
 Gitte asks the service directly and needs neither `glab` nor `gh`. It signs in with the login Git has stored for the host, or with `GITHUB_TOKEN` or `GITLAB_TOKEN`. When neither works, the header simply shows nothing, and `gitte remote` tells you why.
 
 > [!NOTE]
@@ -192,6 +194,7 @@ Use `gitte` for Git work: `gitte status --json`, `gitte diff --json`, `gitte com
 | `gitte branches` | Worktrees, branches and branches that exist only on the remote |
 | `gitte diff [REVISION] [PATH...]` | Changes as a patch, with `--json` as a list of files; with `PATH` only these files or folders |
 | `gitte remote` | Pipeline of the newest pushed commit and the open merge or pull request of the branch |
+| `gitte request [--title TEXT] [--draft]` | Open a merge or pull request for the pushed branch, or print the one that is already open |
 | `gitte review`, `gitte review clear` | The comments you left on lines of a diff, and removing them once they are dealt with |
 | `gitte commit -m MESSAGE [PATH...]` | Commit all uncommitted changes, with `PATH` only these files |
 | `gitte push` | Push the current branch |

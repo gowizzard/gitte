@@ -1219,6 +1219,7 @@ pub const App = struct {
             },
             .request => {
                 if (self.remote_info.number != 0) return self.setMessage("this branch already has an open {s}", .{self.remote_info.noun()});
+                if (!self.remote_info.loaded) return self.setMessage("the remote has not answered yet, try again in a moment", .{});
                 if (!self.canRequest()) return self.setMessage("push a branch other than the main one first", .{});
                 var input: Input = .{ .kind = .request };
                 const subject = self.repo.lastSubject(self.frame_arena.allocator()) catch "";
@@ -2031,9 +2032,12 @@ pub const App = struct {
             .abort => " Abort the merge ",
             .search => " Search ",
             .revert => " Undo a commit ",
-            .request => std.fmt.allocPrint(arena, " New {s} into {s} ", .{
-                self.remote_info.noun(), fit(arena, sheet, self.target_buf[0..self.target_len], inner -| 26),
-            }) catch return,
+            .request => title: {
+                const target = self.target_buf[0..self.target_len];
+                const long = std.fmt.allocPrint(arena, " New {s} into {s} ", .{ self.remote_info.noun(), target }) catch return;
+                if (sheet.gwidth(long) <= inner) break :title long;
+                break :title std.fmt.allocPrint(arena, " Request into {s} ", .{fit(arena, sheet, target, inner -| 15)}) catch return;
+            },
             .worktree => if (input.subject_len >= 7)
                 std.fmt.allocPrint(arena, " New worktree from {s} ", .{input.subject()[0..7]}) catch return
             else

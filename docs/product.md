@@ -53,7 +53,8 @@ Decision with Jonas Kwiedor, 2026-12-27: Gitte may be able to do a lot, but must
 
 ## Order
 
-1. Remote status on the branch through the HTTP API of GitLab and GitHub. Exists since 2026-12-27 for the current branch. Open: the status of other branches in the branch list, and a pull request from a fork.
+1. Remote status on the branch through the HTTP API of GitLab and GitHub. Exists since 2026-12-27 for the current branch. Since 2026-12-28 a merge or pull request can be opened for the branch, as one entry under `more`. Open: the status of other branches in the branch list, and a pull request from a fork.
 2. Writing Git actions. Since 2026-12-27 also undoing a commit (revert) and creating and removing worktrees. As of 2026-12-26 there are commit with selection of individual files, amend the last commit, push, fetch, pull and merge with conflict display, switch, create, merge and delete branches, stash, and discard. Deliberately not planned (decision with Jonas Kwiedor, 2026-12-26): rebase with reordering, cherry-pick, creating tags, bisect, submodules, selection of individual lines.
 3. Control from outside: commands without an interface with `--json`, plus `reload` and `select` for a running gitte, exist since 2026-12-26, see `docs/architecture.md`. Open: opening the diff, the branch list and the commit dialog from outside.
 4. Review comments with a way back to the agent. Exist since 2026-12-27, see `docs/architecture.md`. Open: telling an agent that waits that new comments are there.
+5. A review of the whole interface from the view of a UI and UX designer. Asked for by Jonas Kwiedor on 2026-12-28 for one of the next releases, because the interface already feels like a lot in places. Nothing is decided yet.

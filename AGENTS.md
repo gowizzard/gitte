@@ -8,7 +8,7 @@ Git client for the terminal with commit graph, worktrees and branches, built for
 - `zig build test`: runs all tests
 - `zig build run -- <path>`: starts gitte for a repository
 - `gitte show [REVISION]`: shows changes, in Rex as a floating pane
-- `gitte status|log|branches|diff|remote|review|commit|push|pull|fetch|switch|merge|delete|stash|discard|abort|revert|worktree --json`: the same actions without an interface, for agents
+- `gitte status|log|branches|diff|remote|request|review|commit|push|pull|fetch|switch|merge|delete|stash|discard|abort|revert|worktree --json`: the same actions without an interface, for agents
 - `gitte reload`, `gitte select REVISION`: control an open gitte
 - `gitte skill`, `gitte skill install [AGENT...]`: print the skill in `skills/gitte/SKILL.md` or install it for coding agents
 
