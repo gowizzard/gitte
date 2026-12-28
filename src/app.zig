@@ -1482,10 +1482,16 @@ pub const App = struct {
                         if (text.len == 0) return self.setMessage("type a title first", .{});
                         const current = self.currentWorktree() orelse return;
                         const branch = current.branch orelse return;
-                        const arena = self.frame_arena.allocator();
-                        const url = (self.repo.remoteUrl(arena, branch) catch null) orelse return self.setError("this repository has no remote");
-                        const forced = cliForge(self.repo.setting(arena, "gitte.forge") catch null) catch return;
                         self.busy("creating…");
+                        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                        defer arena_state.deinit();
+                        const arena = arena_state.allocator();
+                        const url = (self.repo.remoteUrl(arena, branch) catch null) orelse {
+                            self.reportStatus(.idle);
+                            self.input = null;
+                            return self.setError("this repository has no remote");
+                        };
+                        const forced = cliForge(self.repo.setting(arena, "gitte.forge") catch null) catch null;
                         const made = forge.create(arena, self.io, .{
                             .root = self.repo.root,
                             .env = self.env,
@@ -1501,6 +1507,7 @@ pub const App = struct {
                                 error.OutOfMemory => return err,
                                 error.NoLogin => "git has no login stored for the host, see gitte remote --help",
                                 error.LoginRefused, error.NotFound => "the login may not write to this project",
+                                error.NoRemote => "the remote is not on GitLab or GitHub",
                                 else => "the host of the remote did not answer",
                             });
                         };
