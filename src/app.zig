@@ -1496,6 +1496,7 @@ pub const App = struct {
                             .title = text,
                         }) catch |err| {
                             self.reportStatus(.idle);
+                            self.input = null;
                             return self.setError(switch (err) {
                                 error.OutOfMemory => return err,
                                 error.NoLogin => "git has no login stored for the host, see gitte remote --help",
@@ -1505,6 +1506,7 @@ pub const App = struct {
                         };
                         self.reportStatus(.idle);
                         const found = made.request orelse {
+                            self.input = null;
                             var reason_buf: [160]u8 = undefined;
                             const reason = if (made.problem.len > 0) made.problem else "the host refused it without a reason";
                             const len = @min(reason.len, reason_buf.len);
