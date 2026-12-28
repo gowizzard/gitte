@@ -106,6 +106,7 @@ const Action = enum {
     copy,
     revert,
     add_worktree,
+    request,
 };
 
 pub const Start = union(enum) {
@@ -128,11 +129,11 @@ const Input = struct {
 
     fresh: bool = false,
 
-    const Kind = enum { commit, branch, discard, merge, abort, amend, stash, merge_branch, delete_branch, drop_stash, search, revert, worktree, remove_worktree, comment };
+    const Kind = enum { commit, branch, discard, merge, abort, amend, stash, merge_branch, delete_branch, drop_stash, search, revert, worktree, remove_worktree, comment, request };
 
     fn asks(self: *const Input) bool {
         return switch (self.kind) {
-            .commit, .branch, .amend, .stash, .search, .worktree, .comment => true,
+            .commit, .branch, .amend, .stash, .search, .worktree, .comment, .request => true,
             else => false,
         };
     }
@@ -162,6 +163,7 @@ const Input = struct {
             .worktree => "create",
             .remove_worktree => "remove",
             .comment => "save",
+            .request => "create",
         };
     }
 
@@ -265,6 +267,8 @@ pub const App = struct {
     remote_inbox: RemoteInfo = .{},
     remote_info: RemoteInfo = .{},
     remote_key: u64 = 0,
+    target_buf: [256]u8 = undefined,
+    target_len: usize = 0,
     remote_pushed: bool = false,
     comment_index: usize = 0,
     comment_target: ?usize = null,
@@ -504,6 +508,17 @@ pub const App = struct {
             hasher.update(branch);
             hasher.update(query.head_buf[0..query.head_len]);
             hasher.update(if (current.status.upstream) "u" else "-");
+        }
+        self.target_len = 0;
+        if (query.url_len > 0) {
+            const branch = query.branch_buf[0..query.branch_len];
+            const remote_name = self.repo.remoteName(arena, branch) catch "origin";
+            if (self.repo.mainBranch(arena, remote_name) catch null) |target| {
+                if (target.len <= self.target_buf.len) {
+                    @memcpy(self.target_buf[0..target.len], target);
+                    self.target_len = target.len;
+                }
+            }
         }
         const key = hasher.final() | 1;
         if (key == self.remote_key and !self.remote_pushed) return;
@@ -802,10 +817,22 @@ pub const App = struct {
                 info.noun(), info.sign(), info.number, info.title_buf[0..info.title_len],
             }) catch return &.{};
             list.append(arena, .{ .key = "Y", .label = label, .action = .copy_link }) catch return &.{};
+        } else if (self.canRequest()) {
+            const label: []const u8 = if (self.remote_info.kind == .gitlab) "open a merge request" else "open a pull request";
+            list.append(arena, .{ .key = "o", .label = label, .action = .request }) catch return &.{};
         }
         list.append(arena, .{ .key = "r", .label = "fetch from the remote", .action = .reload }) catch return &.{};
         if (self.layout.compact) list.append(arena, .{ .key = "q", .label = "quit", .action = .quit }) catch return &.{};
         return list.items;
+    }
+
+    fn canRequest(self: *const App) bool {
+        const info = &self.remote_info;
+        if (!info.loaded or info.number != 0 or self.target_len == 0) return false;
+        const current = self.currentWorktree() orelse return false;
+        const branch = current.branch orelse return false;
+        if (!current.status.upstream or current.status.ahead > 0) return false;
+        return !std.mem.eql(u8, branch, self.target_buf[0..self.target_len]);
     }
 
     fn copySelection(self: *App) void {
@@ -1120,6 +1147,8 @@ pub const App = struct {
             try self.perform(.copy_link);
         } else if (key.matches('v', .{})) {
             try self.perform(.revert);
+        } else if (key.matches('o', .{})) {
+            try self.perform(.request);
         } else if (key.matches('w', .{})) {
             try self.perform(.add_worktree);
         } else if (key.matches('j', .{}) or key.matches(Key.down, .{})) {
@@ -1187,6 +1216,14 @@ pub const App = struct {
                 self.vx.copyToSystemClipboard(self.tty.writer(), .{ .text = info.url_buf[0..info.url_len] }, null) catch
                     return self.setMessage("the terminal did not take the copy", .{});
                 self.setMessage("copied the link to {s}{d}", .{ info.sign(), info.number });
+            },
+            .request => {
+                if (self.remote_info.number != 0) return self.setMessage("this branch already has an open {s}", .{self.remote_info.noun()});
+                if (!self.canRequest()) return self.setMessage("push a branch other than the main one first", .{});
+                var input: Input = .{ .kind = .request };
+                const subject = self.repo.lastSubject(self.frame_arena.allocator()) catch "";
+                input.append(subject[0..@min(subject.len, input.buf.len)]);
+                self.input = input;
             },
             .revert => {
                 const commit = self.selectedCommit() orelse return;
@@ -1438,6 +1475,45 @@ pub const App = struct {
                             try self.setFilter("");
                             self.setMessage("no commit matches that", .{});
                         }
+                        return;
+                    },
+                    .request => {
+                        if (text.len == 0) return self.setMessage("type a title first", .{});
+                        const current = self.currentWorktree() orelse return;
+                        const branch = current.branch orelse return;
+                        const arena = self.frame_arena.allocator();
+                        const url = (self.repo.remoteUrl(arena, branch) catch null) orelse return self.setError("this repository has no remote");
+                        const forced = cliForge(self.repo.setting(arena, "gitte.forge") catch null) catch return;
+                        self.busy("creating…");
+                        const made = forge.create(arena, self.io, .{
+                            .root = self.repo.root,
+                            .env = self.env,
+                            .remote_url = url,
+                            .forced = forced,
+                            .source = branch,
+                            .target = self.target_buf[0..self.target_len],
+                            .title = text,
+                        }) catch |err| {
+                            self.reportStatus(.idle);
+                            return self.setError(switch (err) {
+                                error.OutOfMemory => return err,
+                                error.NoLogin => "git has no login stored for the host, see gitte remote --help",
+                                error.LoginRefused, error.NotFound => "the login may not write to this project",
+                                else => "the host of the remote did not answer",
+                            });
+                        };
+                        self.reportStatus(.idle);
+                        const found = made.request orelse {
+                            var reason_buf: [160]u8 = undefined;
+                            const reason = if (made.problem.len > 0) made.problem else "the host refused it without a reason";
+                            const len = @min(reason.len, reason_buf.len);
+                            @memcpy(reason_buf[0..len], reason[0..len]);
+                            return self.setError(reason_buf[0..len]);
+                        };
+                        self.input = null;
+                        self.setMessage("{s} {s}{d}", .{ if (made.created) "created" else "already open:", made.sign(), found.number });
+                        self.remote_pushed = true;
+                        self.askRemote();
                         return;
                     },
                     .revert => {
@@ -1866,7 +1942,7 @@ pub const App = struct {
         const left_out: u32 = if (self.merge.active) 0 else @intCast(@min(self.skipped.items.len, count));
 
         const body: []const u8 = switch (input.kind) {
-            .commit, .branch, .amend, .stash, .search, .worktree, .comment => input.text(),
+            .commit, .branch, .amend, .stash, .search, .worktree, .comment, .request => input.text(),
             .revert => std.fmt.allocPrint(arena, "A new commit takes back \"{s}\". Nothing is deleted from the history.", .{input.text()}) catch return,
             .remove_worktree => if (input.len > 0)
                 std.fmt.allocPrint(arena, "The folder {s} is removed from disk. The branch {s} stays.", .{ std.fs.path.basename(input.subject()), input.text() }) catch return
@@ -1955,6 +2031,9 @@ pub const App = struct {
             .abort => " Abort the merge ",
             .search => " Search ",
             .revert => " Undo a commit ",
+            .request => std.fmt.allocPrint(arena, " New {s} into {s} ", .{
+                self.remote_info.noun(), fit(arena, sheet, self.target_buf[0..self.target_len], inner -| 26),
+            }) catch return,
             .worktree => if (input.subject_len >= 7)
                 std.fmt.allocPrint(arena, " New worktree from {s} ", .{input.subject()[0..7]}) catch return
             else
@@ -1985,6 +2064,7 @@ pub const App = struct {
                 .search => "Message, author, branch or commit id",
                 .comment => "What should change here?",
                 .worktree => "Branch, for example fix/login",
+                .request => "Title",
                 else => "What did you change?",
             };
             _ = put(sheet, 3, line, room, fit(arena, sheet, placeholder, room), .{ .fg = self.theme.faint(), .bg = field_bg });

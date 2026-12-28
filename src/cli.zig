@@ -7,7 +7,7 @@ const forge = gitte.forge;
 const review = gitte.review;
 const control = @import("control.zig");
 
-pub const Command = enum { status, log, branches, diff, commit, push, pull, @"switch", merge, delete, discard, abort, stash, fetch, reload, select, revert, worktree, remote, review };
+pub const Command = enum { status, log, branches, diff, commit, push, pull, @"switch", merge, delete, discard, abort, stash, fetch, reload, select, revert, worktree, remote, review, request };
 
 const Options = struct {
     path: []const u8 = ".",
@@ -22,6 +22,10 @@ const Options = struct {
     amend: bool = false,
     search: ?[]const u8 = null,
     paths_only: bool = false,
+    title: ?[]const u8 = null,
+    text: ?[]const u8 = null,
+    target: ?[]const u8 = null,
+    draft: bool = false,
 };
 
 const search_depth = 3000;
@@ -278,6 +282,29 @@ fn help(command: Command) []const u8 {
         \\Options:
         \\
         ++ global_options,
+        .request =>
+        \\Open a merge request on GitLab or a pull request on GitHub for the
+        \\current branch. The branch must be pushed. When the branch already has
+        \\an open request, that one is printed and nothing is created. gitte
+        \\signs in the same way as gitte remote; the login must be allowed to
+        \\write.
+        \\
+        \\Examples:
+        \\  gitte request
+        \\  gitte request --title "Round totals to cents" --draft --json
+        \\  gitte request --target release --text "Closes the rounding issue."
+        \\
+        \\Usage:
+        \\  gitte request [options]
+        \\
+        \\Options:
+        \\      --title TEXT     title (default: the subject of the newest commit)
+        \\      --text TEXT      description
+        \\      --target BRANCH  branch to merge into (default: the main branch of
+        \\                       the remote)
+        \\      --draft          mark the request as a draft
+        \\
+        ++ global_options,
         .review =>
         \\Print the comments a person left on lines of a diff in gitte, each with
         \\its file, line number and the line itself. side is "new" for a line of
@@ -458,6 +485,7 @@ pub fn run(init: std.process.Init, command: Command, args: []const [:0]const u8)
         .select => try select(context),
         .remote => try remote(context),
         .review => try reviewCommand(context),
+        .request => try requestCommand(context),
         .revert => try revert(context),
         .worktree => try worktreeCommand(context),
     }
@@ -491,6 +519,14 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
                 failWith(arena, io, options.json, "--limit needs a number");
         } else if (command == .log and std.mem.eql(u8, arg, "--search")) {
             options.search = value(arena, io, options.json, args, &index);
+        } else if (command == .request and std.mem.eql(u8, arg, "--title")) {
+            options.title = value(arena, io, options.json, args, &index);
+        } else if (command == .request and std.mem.eql(u8, arg, "--text")) {
+            options.text = value(arena, io, options.json, args, &index);
+        } else if (command == .request and std.mem.eql(u8, arg, "--target")) {
+            options.target = value(arena, io, options.json, args, &index);
+        } else if (command == .request and std.mem.eql(u8, arg, "--draft")) {
+            options.draft = true;
         } else if (command == .pull and std.mem.eql(u8, arg, "--merge")) {
             options.merge = true;
         } else if (command == .@"switch" and (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--create"))) {
@@ -659,6 +695,55 @@ fn remote(context: Context) !void {
         .pipeline = if (found.pipeline == .none) null else @as(?forge.Pipeline, found.pipeline),
         .request = found.request,
     }, text.items);
+}
+
+fn requestCommand(context: Context) !void {
+    const arena = context.arena;
+    const current = try context.current();
+    const branch = current.branch orelse context.fail("no branch is checked out", .{});
+    const url = try context.repo.remoteUrl(arena, branch) orelse context.fail("this repository has no remote", .{});
+    const forced = forgeSetting(try context.repo.setting(arena, "gitte.forge")) catch context.fail("the remote status is turned off with gitte.forge", .{});
+    if (!current.status.upstream or current.status.ahead > 0) context.fail("push the branch first, the remote does not have its newest commit", .{});
+    const target = context.options.target orelse
+        try context.repo.mainBranch(arena, try context.repo.remoteName(arena, branch)) orelse
+        context.fail("the main branch of the remote is not known, name one with --target", .{});
+    if (std.mem.eql(u8, target, branch)) context.fail("{s} is the branch the request would merge into, switch to another branch or name one with --target", .{branch});
+    const title = std.mem.trim(u8, context.options.title orelse try context.repo.lastSubject(arena), " \t\r\n");
+    if (title.len == 0) context.fail("the request needs a title, pass one with --title", .{});
+
+    const made = forge.create(arena, context.io, .{
+        .root = context.repo.root,
+        .env = context.repo.env,
+        .remote_url = url,
+        .forced = forced,
+        .source = branch,
+        .target = target,
+        .title = title,
+        .text = context.options.text orelse "",
+        .draft = context.options.draft,
+    }) catch |err| switch (err) {
+        error.NoRemote => context.fail("the remote is not on GitLab or GitHub over HTTPS or SSH", .{}),
+        error.NotReachable => context.fail("the host of the remote did not answer", .{}),
+        error.NoLogin => context.fail("git has no login stored for the host over HTTPS; set GITLAB_TOKEN or GITHUB_TOKEN, see gitte remote --help", .{}),
+        error.LoginRefused => context.fail("the host did not accept the login; it needs a token that may write to the project", .{}),
+        error.NotFound => context.fail("the host does not know this project, or the login may not write to it", .{}),
+        else => |e| return e,
+    };
+    const found = made.request orelse context.fail("the host refused the {s}: {s}", .{
+        made.requestName(), if (made.problem.len > 0) made.problem else "it gave no reason",
+    });
+    const text = try std.fmt.allocPrint(arena, "{s} {s} {s}{d} {s}{s}\n{s}\n", .{
+        if (made.created) "created" else "already open:", made.requestName(), made.sign(), found.number, found.title, if (found.draft) " (draft)" else "", found.url,
+    });
+    try context.emit(.{
+        .ok = true,
+        .created = made.created,
+        .branch = branch,
+        .target = target,
+        .host = made.host,
+        .kind = made.kind,
+        .request = found,
+    }, text);
 }
 
 pub fn forgeSetting(value_text: ?[]const u8) error{Off}!?forge.Kind {

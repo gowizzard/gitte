@@ -29,6 +29,7 @@ const usage =
     \\  branches       print worktrees and branches
     \\  diff           print changes as a patch
     \\  remote         print the pipeline and the merge or pull request of the branch
+    \\  request        open a merge or pull request for the branch
     \\  review         print the comments a person left on a diff, or clear them
     \\
     \\Write:

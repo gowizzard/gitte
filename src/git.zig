@@ -325,14 +325,35 @@ pub const Repo = struct {
         return self.act(arena, &.{ "git", "worktree", "add", "--quiet", "-b", branch, path });
     }
 
+    pub fn remoteName(self: Repo, arena: Allocator, branch: ?[]const u8) Error![]const u8 {
+        const current = branch orelse return "origin";
+        const key = try std.fmt.allocPrint(arena, "branch.{s}.remote", .{current});
+        const configured = try self.setting(arena, key) orelse return "origin";
+        return if (std.mem.eql(u8, configured, ".")) "origin" else configured;
+    }
+
     pub fn remoteUrl(self: Repo, arena: Allocator, branch: ?[]const u8) Error!?[]const u8 {
-        var name: []const u8 = "origin";
-        if (branch) |current| {
-            const key = try std.fmt.allocPrint(arena, "branch.{s}.remote", .{current});
-            if (try self.setting(arena, key)) |configured| name = configured;
-        }
-        const key = try std.fmt.allocPrint(arena, "remote.{s}.url", .{name});
+        const key = try std.fmt.allocPrint(arena, "remote.{s}.url", .{try self.remoteName(arena, branch)});
         return self.setting(arena, key);
+    }
+
+    pub fn mainBranch(self: Repo, arena: Allocator, remote: []const u8) Error!?[]const u8 {
+        const ref = try std.fmt.allocPrint(arena, "refs/remotes/{s}/HEAD", .{remote});
+        const out = run(arena, self.io, self.root, &.{ "git", "symbolic-ref", "--quiet", "--short", ref }) catch |err| switch (err) {
+            error.GitFailed => return null,
+            else => |e| return e,
+        };
+        const name = std.mem.trim(u8, out, "\r\n ");
+        if (name.len <= remote.len + 1 or !std.mem.startsWith(u8, name, remote) or name[remote.len] != '/') return null;
+        return name[remote.len + 1 ..];
+    }
+
+    pub fn lastSubject(self: Repo, arena: Allocator) Error![]const u8 {
+        const out = run(arena, self.io, self.root, &.{ "git", "log", "-1", "--format=%s" }) catch |err| switch (err) {
+            error.GitFailed => return "",
+            else => |e| return e,
+        };
+        return std.mem.trim(u8, out, "\r\n ");
     }
 
     pub fn setting(self: Repo, arena: Allocator, key: []const u8) Error!?[]const u8 {
