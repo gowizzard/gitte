@@ -1,19 +1,19 @@
-# gitte ist ein eigenständiges Zig-Programm, kein Rex-Plugin
+# gitte is a standalone Zig program, not a Rex plugin
 
-- Datum: 2026-12-26
+- Date: 2026-12-26
 
-## Anlass
+## Reason
 
-Gesucht war ein Git-Client für das Terminal, der einfacher ist als LazyGit, optisch an GitKraken erinnert, zu Rex passt, mit Agenten zusammenarbeitet und auf dem iPhone lesbar bleibt. Offen war, ob er als Rex-Plugin, als eigenständiges Programm oder als beides entsteht, und in welcher Sprache.
+Wanted was a Git client for the terminal that is simpler than LazyGit, looks like GitKraken, fits Rex, works together with agents and stays readable on the iPhone. Open was whether it becomes a Rex plugin, a standalone program or both, and in which language.
 
-## Entscheidung
+## Decision
 
-`gitte` ist ein eigenständiges Terminal-Programm in Zig mit libvaxis. Die Anbindung an Rex läuft über die `rex`-CLI und liegt allein in `src/rex.zig`. Git wird über die `git`-CLI angesprochen, damit Konfiguration, Hooks und Signaturen unverändert gelten und Worktrees vollständig funktionieren.
+`gitte` is a standalone terminal program in Zig with libvaxis. The connection to Rex runs through the `rex` CLI and lives only in `src/rex.zig`. Git is used through the `git` CLI, so that configuration, hooks and signatures apply unchanged and worktrees work completely.
 
-Zig hat Jonas Kwiedor gewählt. Für Zig spricht, dass Rex auf libghostty aufbaut und libvaxis Maus, Kitty-Tastatur, Kitty-Grafik und das Program Status Protocol mitbringt.
+Jonas Kwiedor chose Zig. In favour of Zig: Rex builds on libghostty, and libvaxis brings mouse, Kitty keyboard, Kitty graphics and the Program Status Protocol.
 
-## Verworfen
+## Rejected
 
-- **Rex-Plugin:** Block-Plugins gibt es erst im Preview-Server 1.1.0, sie sind undokumentiert und ändern sich noch. Der produktive Rechner läuft auf 1.0.1 und soll nicht auf den Preview-Kanal. Ein Plugin, das ganz in Lua geschrieben ist, liefe außerdem nur in Rex. Jonas Kwiedor hat das Plugin am 2026-12-26 vorerst verworfen, auch als zusätzliche Schicht. Es steht nicht mehr in der Reihenfolge in `docs/product.md`.
-- **Go mit Bubble Tea:** hätte zu den übrigen Projekten gepasst und wäre wegen der stabilen Sprache wartungsärmer. Zig ist noch nicht bei 1.0, deshalb ist die Version festgelegt.
-- **Git-Bibliothek statt CLI:** eigene Implementierungen decken Worktrees, Hooks und Signaturen nicht vollständig ab.
+- **Rex plugin:** block plugins only exist from the preview server 1.1.0 on, they are undocumented and still change. The productive machine runs 1.0.1 and is not meant to move to the preview channel. A plugin written entirely in Lua would also only run in Rex. Jonas Kwiedor rejected the plugin for now on 2026-12-26, also as an additional layer. It is no longer in the order in `docs/product.md`.
+- **Go with Bubble Tea:** would have matched the other projects and would need less maintenance because the language is stable. Zig is not at 1.0 yet, which is why the version is pinned.
+- **Git library instead of the CLI:** implementations of their own do not cover worktrees, hooks and signatures completely.
