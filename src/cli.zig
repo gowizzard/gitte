@@ -461,6 +461,8 @@ pub fn run(init: std.process.Init, command: Command, args: []const [:0]const u8)
             "{s} is not inside a Git repository",
             .{options.path},
         )),
+        error.NoSuchFolder => failWith(arena, io, options.json, try std.fmt.allocPrint(arena, "{s} does not exist", .{options.path})),
+        error.GitMissing => failWith(arena, io, options.json, "git is not installed or not on the PATH"),
         else => |e| return e,
     };
     repo.env = init.environ_map;

@@ -8,7 +8,7 @@ pub const record_sep = "\x1e";
 pub const log_format = "--format=%H%x1f%P%x1f%an%x1f%ar%x1f%aI%x1f%D%x1f%s%x1e";
 pub const show_format = "--format=%an%x1f%ae%x1f%ad%x1f%B%x1e";
 
-pub const Error = error{ GitFailed, NotARepository } || Allocator.Error || std.process.RunError;
+pub const Error = error{ GitFailed, NotARepository, NoSuchFolder, GitMissing } || Allocator.Error || std.process.RunError;
 
 pub const Commit = struct {
     hash: []const u8,
@@ -408,8 +408,10 @@ pub const Repo = struct {
     }
 
     pub fn open(arena: Allocator, io: Io, cwd: []const u8) Error!Repo {
+        std.Io.Dir.cwd().access(io, cwd, .{}) catch return error.NoSuchFolder;
         const out = run(arena, io, cwd, &.{ "git", "rev-parse", "--show-toplevel" }) catch |err| switch (err) {
             error.GitFailed => return error.NotARepository,
+            error.FileNotFound => return error.GitMissing,
             else => |e| return e,
         };
         return .{ .io = io, .root = std.mem.trim(u8, out, "\r\n") };

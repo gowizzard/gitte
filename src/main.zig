@@ -87,6 +87,8 @@ pub fn main(init: std.process.Init) !void {
 fn runApp(init: std.process.Init, path: []const u8, start: app_module.Start) !void {
     var app = App.init(init.gpa, init.io, init.environ_map, path, start) catch |err| switch (err) {
         error.NotARepository => fail("{s} is not inside a Git repository", .{path}),
+        error.NoSuchFolder => fail("{s} does not exist", .{path}),
+        error.GitMissing => fail("git is not installed or not on the PATH", .{}),
         else => |e| return e,
     };
     defer app.deinit();
@@ -160,6 +162,8 @@ fn show(init: std.process.Init, args: []const [:0]const u8) !void {
 
     const repo = gitte.git.Repo.open(arena, init.io, path) catch |err| switch (err) {
         error.NotARepository => fail("{s} is not inside a Git repository", .{path}),
+        error.NoSuchFolder => fail("{s} does not exist", .{path}),
+        error.GitMissing => fail("git is not installed or not on the PATH", .{}),
         else => |e| return e,
     };
     try words.appendSlice(arena, given.items);
