@@ -58,7 +58,7 @@ Without `PATH`, `gitte` uses the repository of the current directory. At startup
 | `↑` `↓` or `j` `k` | Move the selection |
 | `g` `G`, `PgUp` `PgDn` | Jump to the start or end, or move by page |
 | `Enter` | Open the diff of the selected entry |
-| `→` `←` | Switch to the file list on the right and back; `Enter` there opens the diff of the selected file |
+| `→` `←` | Move to the file list and back. Press `Enter` on a file to open its diff |
 | `Tab` | Expand and collapse the list of worktrees and branches, also by clicking the branch name in the header; `Enter` there jumps to the commit and closes the list |
 | `r` | Reload |
 | `q` | Quit |
@@ -126,7 +126,9 @@ Gitte asks the service directly and needs neither `glab` nor `gh`. It signs in w
 
 Click to select, the mouse wheel scrolls, the hints in the footer are buttons, and clicking a file opens its diff.
 
-Below 84 columns `gitte` switches to a narrow view. It shows the graph with a card for the selected entry below it, in two lines per commit below 60 columns, and the footer consists of tappable words such as `diff`, `commit`, `pull`, `branches` and `more`. A second tap on the selected entry also opens the diff. This works down to about 27 columns.
+Below 110 columns the card shows a preview of the files. Use `more` → `view all files` or press `→` for the whole list. Scroll over the files to move through them. Tap a checkmark to change the selection, or a filename to see its diff. Press `←` or `Esc` to return to the graph.
+
+Below 84 columns the footer switches to tappable words. Tap `graph` to leave the file list. A second tap on the selected graph entry opens its diff. Below 60 columns each commit takes two lines. Actions that do not fit on the card are available under `more`.
 
 ### Showing changes
 

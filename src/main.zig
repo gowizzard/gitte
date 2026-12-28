@@ -213,6 +213,7 @@ fn print(io: std.Io, text: []const u8) !void {
 }
 
 test {
+    _ = app_module;
     _ = @import("cli.zig");
     _ = @import("skill.zig");
     _ = @import("control.zig");

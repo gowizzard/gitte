@@ -54,12 +54,14 @@ From 110 columns on the commit list is at most 150 columns wide, the rest goes t
 
 In the wide view the column with branches and tags is left of the graph and connected to the commit with a line in the color of the lane.
 
+The file list uses the same selection and scroll position logic at every width. Below 110 columns, focusing the files gives `drawCardFiles` the full body instead of the preview area. The graph selection stays in place. In the detail column, focusing the files reserves space for the list even when the commit message is long.
+
 ## The more list
 
 Decision with Jonas Kwiedor, 2026-12-27: the tool may do a lot but must never look overloaded, see `docs/product.md`. So actions that are not needed all the time have no place of their own on the screen. The footer has one entry `more` (`.`), which opens a sheet at the bottom (`App.menu`, `App.menuItems`, `App.drawMenu`).
 
 - `menuItems` builds the list for the selected row and the focus: search, copy, undo, new branch and new worktree on a commit; copy and worktree on a branch; copy and remove on a worktree; the link of the merge or pull request when there is one.
-- Every entry carries its key. The key works without opening the list, the list is how people find it. In the narrow view the keys are hidden and every entry is two rows high for a finger.
+- Every entry carries its key. The key works without opening the list. In the narrow view the keys are hidden and each entry gets two rows when space allows. The list includes `view all files` when there is no detail column and the actions that could not fit on the card. In short panes the list scrolls with the selection.
 - While the list is open it takes all keys and clicks. A click outside closes it.
 - The tab bar of the narrow view gives every field the width of its label once the labels no longer fit equal fields, so five entries still fit 27 columns.
 
@@ -68,7 +70,7 @@ Decision with Jonas Kwiedor, 2026-12-27: the tool may do a lot but must never lo
 `/` opens the input bar and filters the loaded commits while the person types (`App.setFilter`, `App.applyFilter`). `git.matches` compares without case against the subject, the author, the names of branches and tags, and the start of the hash.
 
 - `App.all_commits` and `App.all_lanes` keep the full list from `data_arena`. `App.commits` and `App.lanes` are what is drawn: the full list, or the matches in `filter_arena`. The matches are laid out as single nodes without parents, because lanes between commits that are not shown would lie.
-- The search text stays in the header as a chip with `✕` while it applies. `Esc` in the graph or a click on the chip clears it. Cancelling the input clears it too; confirming with no match clears it and says so.
+- The header reserves space for the search chip before drawing the branch and status. `Esc` in the graph or a click on the chip clears the filter. Cancelling the input, confirming with no match or jumping to a branch outside the results also clears it.
 - The row with the uncommitted changes never matches. `hasChanges` therefore looks at `all_commits`.
 - `gitte log --search TEXT` uses the same `git.matches` over the newest 3000 commits.
 
@@ -95,7 +97,7 @@ Commit, push and pull run through `git.Repo.act`. Instead of an error the functi
 - **Use with a finger:** below 60 columns and from 20 rows on the footer is a bar three rows high (`App.drawTabBar`), messages are in its top row. From 60 to 83 columns it is one row of clickable words: the tall bar looked too heavy in a narrow pane on a desktop (Jonas Kwiedor, 2026-12-27). Header and footer have no background colour of their own: a pane is rarely a whole number of rows high, the terminal paints the rest below the last row in that row's colour, and a coloured footer then looked taller than the header (Jonas Kwiedor, 2026-12-27). The buttons of the card and of the input bar share the full width there. `Hit.last_row` allows areas over several rows.
 - `GIT_TERMINAL_PROMPT=0` is set so that Git does not ask for a password in the terminal and destroy the interface. Credentials have to come from the SSH agent or a credential helper.
 
-Clickable areas are in `App.hits` with row and columns. Footer, bar and buttons register there while drawing. Commit message, branch name, search, comments and all questions (discard, merge, abort, undo, remove) use the same bar at the bottom (`App.input` with `Input.kind`); destructive actions color it red.
+Clickable areas are in `App.hits` with row and columns. Commit message, branch name, search, comments and all questions use the same input bar at the bottom. Destructive actions color it red. While the bar is open, `drawInput` replaces the footer, clears the underlying click targets and registers only the two visible buttons. Validation messages appear directly above them.
 
 ## Remote status
 

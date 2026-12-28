@@ -124,7 +124,7 @@ const Input = struct {
     kind: Kind = .commit,
     buf: [240]u8 = undefined,
     len: usize = 0,
-    subject_buf: [256]u8 = undefined,
+    subject_buf: [std.fs.max_path_bytes]u8 = undefined,
     subject_len: usize = 0,
 
     fresh: bool = false,
@@ -143,9 +143,9 @@ const Input = struct {
     }
 
     fn setSubject(self: *Input, bytes: []const u8) void {
-        const len = @min(bytes.len, self.subject_buf.len);
-        @memcpy(self.subject_buf[0..len], bytes[0..len]);
-        self.subject_len = len;
+        std.debug.assert(bytes.len <= self.subject_buf.len);
+        @memcpy(self.subject_buf[0..bytes.len], bytes);
+        self.subject_len = bytes.len;
     }
 
     fn primary(self: *const Input) []const u8 {
@@ -235,6 +235,7 @@ const Layout = struct {
     check_x: u16 = 0,
     check_end: u16 = 0,
     compact: bool = false,
+    row_buttons: bool = false,
     menu_top: u16 = 0,
 };
 
@@ -258,7 +259,7 @@ pub const App = struct {
     lanes: graph.Graph = .{ .rows = &.{}, .width = 0 },
     all_commits: []const git.Commit = &.{},
     all_lanes: graph.Graph = .{ .rows = &.{}, .width = 0 },
-    filter_buf: [120]u8 = undefined,
+    filter_buf: [240]u8 = undefined,
     filter_len: usize = 0,
     menu: ?usize = null,
     remote_lock: Io.Mutex = .init,
@@ -787,10 +788,13 @@ pub const App = struct {
                         list.append(arena, .{ .key = "x", .label = "remove this worktree", .action = .discard, .danger = true }) catch return &.{};
                     }
                 },
-                .branch, .remote => list.appendSlice(arena, &.{
-                    .{ .key = "y", .label = "copy the branch name", .action = .copy },
-                    .{ .key = "w", .label = "open in a new worktree", .action = .add_worktree },
-                }) catch return &.{},
+                .branch, .remote => {
+                    if (self.layout.compact) list.appendSlice(arena, self.branchActions()) catch return &.{};
+                    list.appendSlice(arena, &.{
+                        .{ .key = "y", .label = "copy the branch name", .action = .copy },
+                        .{ .key = "w", .label = "open in a new worktree", .action = .add_worktree },
+                    }) catch return &.{};
+                },
             };
             list.append(arena, .{ .key = "n", .label = "new branch", .action = .new_branch }) catch return &.{};
         } else if (self.focus == .files) {
@@ -800,6 +804,12 @@ pub const App = struct {
                 .{ .key = "esc", .label = "show all commits again", .action = .clear_search }
             else
                 .{ .key = "/", .label = "search commits", .action = .search }) catch return &.{};
+            if (self.layout.detail_width == 0 and self.filesAvailable()) {
+                list.append(arena, .{ .key = "→", .label = "view all files", .action = .focus_files }) catch return &.{};
+            }
+            if (self.layout.detail_width == 0 and !self.layout.row_buttons) {
+                list.appendSlice(arena, self.rowActions()) catch return &.{};
+            }
             if (self.selectedCommit()) |commit| switch (commit.kind) {
                 .commit => list.appendSlice(arena, &.{
                     .{ .key = "y", .label = "copy the commit id", .action = .copy },
@@ -935,6 +945,17 @@ pub const App = struct {
         return commit.kind == .commit and std.mem.eql(u8, commit.hash, current.head);
     }
 
+    fn branchActions(self: *const App) []const Hint {
+        const target = self.switchTarget() orelse return &.{};
+        const actions = &[_]Hint{
+            .{ .key = "s", .label = "switch", .action = .switch_branch },
+            .{ .key = "m", .label = "merge", .action = .merge_branch },
+            .{ .key = "x", .label = "delete", .action = .discard, .danger = true },
+        };
+        if (self.merge.active) return &.{};
+        return if (self.isRemoteOnly(target)) actions[0..2] else actions;
+    }
+
     fn rowActions(self: *App) []const Hint {
         const arena = self.frame_arena.allocator();
         var list: std.ArrayList(Hint) = .empty;
@@ -946,14 +967,10 @@ pub const App = struct {
             },
             .stash => list.appendSlice(arena, &.{
                 .{ .key = "z", .label = "apply", .action = .stash },
-                .{ .key = "x", .label = "delete", .action = .discard },
+                .{ .key = "x", .label = "delete", .action = .discard, .danger = true },
             }) catch return &.{},
             .commit => {
-                if (self.switchTarget()) |target| {
-                    list.append(arena, .{ .key = "s", .label = "switch", .action = .switch_branch }) catch return &.{};
-                    if (!self.merge.active) list.append(arena, .{ .key = "m", .label = "merge", .action = .merge_branch }) catch return &.{};
-                    if (!self.isRemoteOnly(target)) list.append(arena, .{ .key = "x", .label = "delete", .action = .discard }) catch return &.{};
-                }
+                list.appendSlice(arena, self.branchActions()) catch return &.{};
                 if (self.onHead() and self.canAmend()) {
                     list.append(arena, .{ .key = "e", .label = "amend", .action = .amend }) catch return &.{};
                 }
@@ -984,19 +1001,19 @@ pub const App = struct {
         for (actions) |hint| {
             const text_width = win.gwidth(hint.label) + (if (keys) @as(u16, 2) else 0);
             const width: u16 = if (spread) (win.width - 1 - count) / count else text_width + 2;
-            const danger = std.mem.eql(u8, hint.label, "delete");
             win.child(.{ .x_off = col, .y_off = y, .width = width, .height = 1 }).fill(.{ .style = .{ .bg = bg } });
             var text_x = col + (width -| text_width) / 2;
             if (keys) {
                 text_x = put(win, text_x, y, width, hint.key orelse "", .{ .fg = self.theme.accent(), .bg = bg, .bold = true }) + 1;
             }
             _ = put(win, text_x, y, width, hint.label, .{
-                .fg = if (danger) self.theme.negative() else self.theme.muted(),
+                .fg = if (hint.danger) self.theme.negative() else self.theme.muted(),
                 .bg = bg,
             });
             if (hint.action) |action| self.addHit(origin_x + col, origin_x + col + width, origin_y + y, action);
             col += width + 1;
         }
+        self.layout.row_buttons = true;
         return total;
     }
 
@@ -1043,7 +1060,7 @@ pub const App = struct {
 
     fn filesAvailable(self: *const App) bool {
         const details = self.details orelse return false;
-        return self.layout.detail_width > 0 and details.files.len > 0;
+        return details.files.len > 0;
     }
 
     fn message(self: *const App) []const u8 {
@@ -1104,6 +1121,9 @@ pub const App = struct {
             self.menu = @min(selected + 1, items.len - 1);
         } else if (key.matches('k', .{}) or key.matches(Key.up, .{})) {
             self.menu = selected -| 1;
+        } else if (key.matches(Key.right, .{}) and self.focus == .graph and self.filesAvailable()) {
+            self.menu = null;
+            try self.perform(.focus_files);
         } else if (key.matches(Key.enter, .{})) {
             const action = items[@min(selected, items.len - 1)].action orelse return;
             self.menu = null;
@@ -1208,7 +1228,10 @@ pub const App = struct {
                 input.append(self.filter_buf[0..self.filter_len]);
                 self.input = input;
             },
-            .clear_search => try self.setFilter(""),
+            .clear_search => {
+                self.focus = .graph;
+                try self.setFilter("");
+            },
             .copy => self.copySelection(),
             .copy_link => {
                 const info = &self.remote_info;
@@ -1249,8 +1272,9 @@ pub const App = struct {
                 self.input = input;
             },
             .toggle_focus => self.focus = if (self.focus == .graph) .sidebar else .graph,
-            .focus_files => if (self.filesAvailable()) {
-                self.focus = .files;
+            .focus_files => {
+                self.loadDetails();
+                if (self.filesAvailable()) self.focus = .files;
             },
             .toggle_file => if (self.focus == .files) try self.toggleFile(self.file_selected),
             .switch_branch => {
@@ -1280,6 +1304,7 @@ pub const App = struct {
                         const wt = self.worktrees[index];
                         if (std.mem.eql(u8, wt.path, self.repo.root)) return self.setMessage("you are in this folder, it cannot be removed", .{});
                         var input: Input = .{ .kind = .remove_worktree };
+                        if (wt.path.len > input.subject_buf.len) return self.setError("folder path too long");
                         input.setSubject(wt.path);
                         input.append(wt.branch orelse "");
                         self.input = input;
@@ -1297,23 +1322,18 @@ pub const App = struct {
                     const target = self.switchTarget() orelse return;
                     if (self.isRemoteOnly(target)) return self.setMessage("that branch exists only on the remote", .{});
                     var input: Input = .{ .kind = .delete_branch };
+                    if (target.len > input.subject_buf.len) return self.setError("branch name too long");
                     input.setSubject(target);
                     self.input = input;
                     return;
                 }
-                if (self.merge.active) return self.setMessage("abort the merge to throw its changes away", .{});
-                if (!self.onChanges()) return;
-                const details = self.details orelse return;
-                if (self.file_selected >= details.files.len) return;
-                var input: Input = .{ .kind = .discard };
-                input.setSubject(details.files[self.file_selected].path);
-                input.fresh = !(self.repo.inHead(self.frame_arena.allocator(), input.subject()) catch true);
-                self.input = input;
+                self.confirmDiscard();
             },
             .merge_branch => {
                 if (self.merge.active) return self.setMessage("finish or abort the merge first", .{});
                 const target = self.switchTarget() orelse return self.setMessage("select another branch first", .{});
                 var input: Input = .{ .kind = .merge_branch };
+                if (target.len > input.subject_buf.len) return self.setError("branch name too long");
                 input.setSubject(target);
                 self.input = input;
             },
@@ -1346,13 +1366,13 @@ pub const App = struct {
             .activate => switch (self.focus) {
                 .graph => try self.openDiff(0),
                 .files => try self.openDiff(self.file_selected),
-                .sidebar => self.jumpToSideItem(),
+                .sidebar => try self.jumpToSideItem(),
             },
             .commit => {
                 if (!self.hasChanges() and !self.merge.active) return self.setMessage("nothing to commit", .{});
                 const current = self.currentWorktree() orelse return;
                 if (self.merge.conflicts.len > 0) {
-                    return self.setMessage("fix the conflicts first, {d} left", .{self.merge.conflicts.len});
+                    return self.setMessage("fix conflicts first ({d})", .{self.merge.conflicts.len});
                 }
                 if (self.merge.active) {
                     var input: Input = .{};
@@ -1637,8 +1657,26 @@ pub const App = struct {
         }
     }
 
+    fn confirmDiscard(self: *App) void {
+        if (self.merge.active) return self.setMessage("abort the merge to throw its changes away", .{});
+        if (!self.onChanges()) return;
+        const details = self.details orelse return;
+        if (self.file_selected >= details.files.len) return;
+        const path = details.files[self.file_selected].path;
+        var input: Input = .{ .kind = .discard };
+        if (path.len > input.subject_buf.len) return self.setError("file path too long");
+        input.setSubject(path);
+        input.fresh = !(self.repo.inHead(self.frame_arena.allocator(), path) catch true);
+        self.input = input;
+    }
+
     fn pageStep(self: *const App) i32 {
-        return @max(1, @as(i32, self.layout.list_height / self.layout.row_step) - 1);
+        const rows = switch (self.focus) {
+            .graph => self.layout.list_height / self.layout.row_step,
+            .sidebar => self.layout.body_height,
+            .files => self.layout.files_rows,
+        };
+        return @max(1, @as(i32, rows) - 1);
     }
 
     fn move(self: *App, delta: i32) void {
@@ -1658,7 +1696,7 @@ pub const App = struct {
         return @intCast(std.math.clamp(next, 0, @as(i64, @intCast(len - 1))));
     }
 
-    fn jumpToSideItem(self: *App) void {
+    fn jumpToSideItem(self: *App) !void {
         if (self.sideCount() == 0) return;
         const hash, const name = switch (self.sideItem(self.side_selected)) {
             .worktree => |index| .{ self.worktrees[index].head, self.worktrees[index].name() },
@@ -1667,6 +1705,7 @@ pub const App = struct {
         };
         self.preferred_len = @min(name.len, self.preferred_buf.len);
         @memcpy(self.preferred_buf[0..self.preferred_len], name[0..self.preferred_len]);
+        if (self.filter().len > 0 and self.findCommit(hash) == null) try self.setFilter("");
         if (self.findCommit(hash)) |index| {
             self.selected = index;
             self.focus = .graph;
@@ -1762,11 +1801,16 @@ pub const App = struct {
         const row: u16 = @intCast(mouse.row);
         const in_side = col < self.layout.side_width;
         const in_list = col >= self.layout.list_x and col < self.layout.list_x + self.layout.list_width;
+        const on_file = self.layout.files_rows > 0 and
+            col >= self.layout.files_x and col < self.layout.files_end and
+            row >= self.layout.files_y and row < self.layout.files_y + self.layout.files_rows;
 
         if (self.input != null) {
             if (mouse.button != .left or mouse.type != .press) return;
-            if (self.hitAt(col, row)) |action| return self.perform(action);
-            return;
+            const action = self.hitAt(col, row) orelse return;
+            if (action != .cancel and action != .submit) return;
+            self.message_len = 0;
+            return self.perform(action);
         }
         if (self.menu != null) {
             if (mouse.button != .left or mouse.type != .press) return;
@@ -1800,25 +1844,26 @@ pub const App = struct {
                 const delta: i32 = if (mouse.button == .wheel_up) -wheel_step else wheel_step;
                 if (in_side) {
                     self.side_selected = shift(self.side_selected, delta, self.sideCount());
+                } else if (on_file or (self.focus == .files and self.layout.detail_width == 0)) {
+                    self.focus = .files;
+                    self.move(delta);
                 } else {
+                    self.focus = .graph;
                     self.selected = shift(self.selected, delta, self.commits.len);
                 }
             },
             .left => {
                 if (mouse.type != .press) return;
                 self.message_len = 0;
-                const on_file = self.layout.files_rows > 0 and
-                    col >= self.layout.files_x and col < self.layout.files_end and
-                    row >= self.layout.files_y and row < self.layout.files_y + self.layout.files_rows;
                 if (self.hitAt(col, row)) |action| {
                     return self.perform(action);
                 } else if (on_file and !in_side) {
                     self.file_selected = self.layout.files_first + (row - self.layout.files_y);
-                    if (self.filesAvailable()) self.focus = .files;
+                    if (self.layout.detail_width > 0) self.focus = .files;
                     if (col >= self.layout.check_x and col < self.layout.check_end) {
                         try self.toggleFile(self.file_selected);
                     } else if (self.layout.discard_x > 0 and col >= self.layout.discard_x) {
-                        try self.perform(.discard);
+                        self.confirmDiscard();
                     } else {
                         try self.openDiff(self.file_selected);
                     }
@@ -1829,7 +1874,7 @@ pub const App = struct {
                     const item = self.side_rows[index] orelse return;
                     self.focus = .sidebar;
                     self.side_selected = item;
-                    self.jumpToSideItem();
+                    try self.jumpToSideItem();
                 } else if (in_list) {
                     if (row < self.layout.list_top) return;
                     const offset = row - self.layout.list_top;
@@ -1860,7 +1905,7 @@ pub const App = struct {
 
         const compact = win.width < 84;
         const footer_height: u16 = if (win.width < two_line_width and win.height >= 20) 3 else 1;
-        const spacer: u16 = if (footer_height == 1 and win.height >= 14) 1 else 0;
+        const spacer: u16 = if (footer_height == 1 and (win.height >= 14 or self.message_len > 0)) 1 else 0;
         self.layout = .{
             .body_top = 1,
             .body_height = win.height - 1 - footer_height - spacer,
@@ -1870,15 +1915,16 @@ pub const App = struct {
         };
         if (self.diff_view) |*view| {
             view.draw(win.child(.{ .height = self.layout.body_top + self.layout.body_height }), &self.theme, self.frame_arena.allocator());
-            self.drawFooter(win);
-            self.drawInput(win);
+            if (self.input != null) self.drawInput(win) else self.drawFooter(win);
             return;
         }
         self.drawHeader(win);
-        if (self.layout.compact) self.drawCompact(win) else self.drawWide(win);
         if (self.focus == .files and !self.filesAvailable()) self.focus = .graph;
+        if (self.focus == .files and (win.width < detail_threshold or self.layout.body_height < 5)) {
+            self.drawCardFiles(win.child(.{ .y_off = 1, .height = self.layout.body_height }), 0, 0, 1);
+        } else if (self.layout.compact) self.drawCompact(win) else self.drawWide(win);
+        if (self.input != null) return self.drawInput(win);
         self.drawFooter(win);
-        self.drawInput(win);
         self.drawMenu(win);
     }
 
@@ -1909,8 +1955,10 @@ pub const App = struct {
             _ = put(sheet, win.width - 2 - sheet.gwidth(close), 0, win.width, close, .{ .fg = self.theme.faint(), .bg = bg });
         }
 
-        for (items, 0..) |item, position| {
-            const index: u16 = @intCast(position);
+        const visible = (height - 1) / step;
+        const first = (@min(selected, items.len - 1) + 1) -| visible;
+        for (items[first..], first..) |item, position| {
+            const index: u16 = @intCast(position - first);
             const row = 1 + index * step;
             if (row + step > height) break;
             const active = position == @min(selected, items.len - 1);
@@ -1938,6 +1986,7 @@ pub const App = struct {
 
     fn drawInput(self: *App, win: Window) void {
         const input = if (self.input) |*value| value else return;
+        self.hit_count = 0;
         if (win.height < 5 or win.width < 16) return;
         const arena = self.frame_arena.allocator();
         const roomy = win.height >= 13;
@@ -1966,11 +2015,14 @@ pub const App = struct {
             .delete_branch => std.fmt.allocPrint(arena, "{s} is deleted on this computer. The remote branch stays.", .{input.subject()}) catch return,
             .drop_stash => "The changes in this stash are gone for good.",
             .merge => std.fmt.allocPrint(arena, "Both sides have new commits. Merge the remote ones into {s}?", .{branch}) catch return,
-            .abort => std.fmt.allocPrint(arena, "{s} goes back to where it was before the pull.", .{branch}) catch return,
+            .abort => std.fmt.allocPrint(arena, "{s} goes back to where it was before the merge.", .{branch}) catch return,
         };
         const body_room = if (asks) room else inner;
 
-        var starts: [3]usize = @splat(0);
+        const overhead: u16 = if (roomy) 4 else if (self.message_len > 0) 3 else 2;
+        const max_lines = if (asks) @as(u16, if (roomy) 3 else 1) else win.height - overhead;
+        const starts = arena.alloc(usize, max_lines) catch return;
+        starts[0] = 0;
         var line_count: usize = 1;
         var offset: usize = 0;
         while (offset < body.len) {
@@ -1980,14 +2032,15 @@ pub const App = struct {
             if (line_count < starts.len) {
                 starts[line_count] = offset;
                 line_count += 1;
+            } else if (asks) {
+                std.mem.copyForwards(usize, starts[0 .. starts.len - 1], starts[1..]);
+                starts[starts.len - 1] = offset;
             } else {
-                starts[0] = starts[1];
-                starts[1] = starts[2];
-                starts[2] = offset;
+                break;
             }
         }
-        const field_rows: u16 = if (roomy or !asks) @intCast(line_count) else 1;
-        const height: u16 = @min(win.height, field_rows + (if (roomy) @as(u16, 4) else 2));
+        const field_rows: u16 = @intCast(line_count);
+        const height = field_rows + overhead;
         const y = win.height - height;
         const sheet = win.child(.{ .y_off = y, .width = width, .height = height });
         const bg = self.theme.surface();
@@ -2026,10 +2079,12 @@ pub const App = struct {
         };
         const summary_width: u16 = if (width >= 36) sheet.gwidth(summary) else 0;
         const title: []const u8 = switch (input.kind) {
-            .commit => std.fmt.allocPrint(arena, " {s} {s} ", .{
-                if (self.merge.active) "Commit the merge into" else "Commit to",
-                fit(arena, sheet, branch, inner -| ((if (self.merge.active) @as(u16, 25) else 13) + summary_width)),
-            }) catch return,
+            .commit => title: {
+                const verb = if (self.merge.active) "Commit merge to" else "Commit to";
+                const available = inner -| (sheet.gwidth(verb) + 3);
+                const branch_width = if (available >= summary_width + 6) available -| (summary_width + 1) else available;
+                break :title std.fmt.allocPrint(arena, " {s} {s} ", .{ verb, fit(arena, sheet, branch, branch_width) }) catch return;
+            },
             .branch => " New branch ",
             .amend => " Change the last commit ",
             .stash => " Set changes aside ",
@@ -2064,6 +2119,8 @@ pub const App = struct {
         const summary_x = width -| (2 + summary_width);
         if (summary_width > 0 and summary_x > title_end) {
             _ = put(sheet, summary_x, 0, width, summary, .{ .fg = self.theme.muted(), .bg = bg });
+        } else if (roomy and (input.kind == .commit or input.kind == .amend or input.kind == .search)) {
+            _ = put(sheet, 2, 1, inner, fit(arena, sheet, summary, inner), .{ .fg = self.theme.muted(), .bg = bg });
         }
 
         const line: u16 = if (roomy) 2 else 1;
@@ -2084,37 +2141,43 @@ pub const App = struct {
             sheet.showCursor(3, line);
         } else {
             const text = arena.dupe(u8, body) catch return;
-            const first: usize = line_count - @min(line_count, field_rows);
-            var shown: u16 = 0;
-            while (shown < field_rows and line + shown + 1 < height) : (shown += 1) {
-                const index = first + shown;
+            var index: u16 = 0;
+            while (index < field_rows) : (index += 1) {
                 const from = starts[index];
                 const to = if (index + 1 < line_count) starts[index + 1] else text.len;
-                const end = put(sheet, text_x, line + shown, body_room, text[from..to], .{ .bg = field_bg });
-                if (asks and index + 1 == line_count) sheet.showCursor(@min(end, 3 + room), line + shown);
+                const end = put(sheet, text_x, line + index, body_room, text[from..to], .{ .bg = field_bg });
+                if (asks and index + 1 == line_count) sheet.showCursor(@min(end, 3 + room), line + index);
             }
         }
 
         const buttons_row = height - 1;
+        if (self.message_len > 0) {
+            _ = put(sheet, 2, buttons_row - 1, inner, fit(arena, sheet, self.message(), inner), .{
+                .fg = if (self.message_error) self.theme.negative() else self.theme.warning(),
+                .bg = bg,
+            });
+        }
         const primary_label = std.fmt.allocPrint(arena, " {c}{s} ", .{
             std.ascii.toUpper(input.primary()[0]),
             input.primary()[1..],
         }) catch return;
         const cancel_label = " Cancel ";
         if (self.layout.compact) {
-            const half = (width - 5) / 2;
-            const cancel_x: u16 = 2;
+            const cancel_x: u16 = if (width < 20) 0 else 2;
+            const half = (width - 2 * cancel_x - 1) / 2;
             const primary_x = cancel_x + half + 1;
+            const cancel = "Cancel";
+            const primary = if (input.kind == .abort and half < 11) "Abort" else std.mem.trim(u8, primary_label, " ");
             sheet.child(.{ .x_off = cancel_x, .y_off = buttons_row, .width = half, .height = 1 }).fill(.{ .style = .{ .bg = self.theme.selection(false) } });
             sheet.child(.{ .x_off = primary_x, .y_off = buttons_row, .width = half, .height = 1 }).fill(.{ .style = .{ .bg = tone } });
-            _ = put(sheet, cancel_x + (half -| sheet.gwidth(cancel_label)) / 2, buttons_row, width, cancel_label, .{ .bg = self.theme.selection(false) });
-            _ = put(sheet, primary_x + (half -| sheet.gwidth(primary_label)) / 2, buttons_row, width, primary_label, .{
+            _ = put(sheet, cancel_x + (half -| sheet.gwidth(cancel)) / 2, buttons_row, half, cancel, .{ .bg = self.theme.selection(false) });
+            _ = put(sheet, primary_x + (half -| sheet.gwidth(primary)) / 2, buttons_row, half, primary, .{
                 .fg = .{ .rgb = self.theme.bg },
                 .bg = tone,
                 .bold = true,
             });
-            self.addHit(0, primary_x, y + buttons_row, .cancel);
-            self.addHit(primary_x, width, y + buttons_row, .submit);
+            self.addHit(cancel_x, cancel_x + half, y + buttons_row, .cancel);
+            self.addHit(primary_x, primary_x + half, y + buttons_row, .submit);
             return;
         }
         const primary_x = width -| (2 + sheet.gwidth(primary_label));
@@ -2129,8 +2192,8 @@ pub const App = struct {
             .bg = tone,
             .bold = true,
         });
-        self.addHit(cancel_x, primary_x, y + buttons_row, .cancel);
-        self.addHit(primary_x, width - 1, y + buttons_row, .submit);
+        self.addHit(cancel_x, cancel_x + sheet.gwidth(cancel_label), y + buttons_row, .cancel);
+        self.addHit(primary_x, primary_x + sheet.gwidth(primary_label), y + buttons_row, .submit);
     }
 
     fn drawWide(self: *App, win: Window) void {
@@ -2192,10 +2255,8 @@ pub const App = struct {
         const bg = .default;
         bar.fill(.{ .style = .{ .bg = bg } });
 
-        var col = put(bar, 1, 0, bar.width, std.fs.path.basename(self.repo.root), .{ .bg = bg, .bold = true });
-
         var limit = bar.width;
-        if (self.filter().len > 0 and bar.width >= 24) {
+        if (self.filter().len > 0) {
             const room = bar.width / 2;
             const label = std.fmt.allocPrint(arena, " {s} ✕ ", .{fit(arena, bar, self.filter(), room -| 4)}) catch return;
             const width = bar.gwidth(label);
@@ -2205,21 +2266,30 @@ pub const App = struct {
             limit -|= 1;
         }
 
-        const current = self.currentWorktree() orelse return;
+        const repo = std.fs.path.basename(self.repo.root);
+        const current = self.currentWorktree() orelse {
+            _ = put(bar, 1, 0, limit, fit(arena, bar, repo, limit -| 1), .{ .bold = true });
+            return;
+        };
         const branch = current.branch orelse current.head[0..@min(current.head.len, 7)];
+        const repo_room = limit -| (5 + @min(bar.gwidth(branch), limit / 2));
+        var col: u16 = 0;
+        if (repo_room >= 3) col = put(bar, 1, 0, repo_room, fit(arena, bar, repo, repo_room), .{ .bold = true });
         const branch_start = col + 1;
-        col = put(bar, col + 2, 0, limit, branch, .{ .fg = self.theme.muted(), .bg = bg });
+        const branch_x = if (col == 0) 1 else col + 2;
+        const branch_room = limit -| (branch_x + 2);
+        col = put(bar, branch_x, 0, branch_room, fit(arena, bar, branch, branch_room), .{ .fg = self.theme.muted(), .bg = bg });
         col = put(bar, col + 1, 0, limit, if (self.focus == .sidebar) "▴" else "▾", .{ .fg = self.theme.accent(), .bg = bg });
         self.addHit(branch_start, col + 1, 0, .toggle_focus);
 
         const status = current.status;
         if (status.ahead > 0) {
             const text = std.fmt.allocPrint(arena, "↑{d}", .{status.ahead}) catch return;
-            col = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.positive(), .bg = bg });
+            if (col + 2 + bar.gwidth(text) <= limit) col = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.positive(), .bg = bg });
         }
         if (status.behind > 0) {
             const text = std.fmt.allocPrint(arena, "↓{d}", .{status.behind}) catch return;
-            col = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.warning(), .bg = bg });
+            if (col + 2 + bar.gwidth(text) <= limit) col = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.warning(), .bg = bg });
         }
         col = self.drawRemote(bar, col, limit, bg);
         if (self.merge.active) {
@@ -2230,11 +2300,15 @@ pub const App = struct {
                 }) catch return
             else
                 "● merging, ready to commit";
-            _ = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.negative(), .bg = bg, .bold = true });
+            const short = if (self.merge.conflicts.len > 0) "conflict" else "merging";
+            const room = limit -| (col + 2);
+            _ = put(bar, col + 2, 0, room, if (bar.gwidth(text) <= room) text else fit(arena, bar, short, room), .{ .fg = self.theme.negative(), .bg = bg, .bold = true });
         } else if (status.changes > 0) {
             const noun: []const u8 = if (status.changes == 1) "change" else "changes";
             const text = std.fmt.allocPrint(arena, "● {d} {s}", .{ status.changes, noun }) catch return;
-            _ = put(bar, col + 2, 0, limit, text, .{ .fg = self.theme.warning(), .bg = bg });
+            const room = limit -| (col + 2);
+            const shown = if (bar.gwidth(text) <= room) text else std.fmt.allocPrint(arena, "●{d}", .{status.changes}) catch return;
+            if (bar.gwidth(shown) <= room) _ = put(bar, col + 2, 0, room, shown, .{ .fg = self.theme.warning(), .bg = bg });
         }
     }
 
@@ -2248,12 +2322,6 @@ pub const App = struct {
     fn footerHints(self: *App, width: u16) []const Hint {
         const compact = self.layout.compact;
         const tiny = width < 36;
-        if (self.input) |*input| {
-            const list = self.frame_arena.allocator().alloc(Hint, 2) catch return &.{};
-            list[0] = .{ .key = if (compact) null else "enter", .label = input.primary(), .action = .submit };
-            list[1] = .{ .key = if (compact) null else "esc", .label = "cancel", .action = .cancel };
-            return list;
-        }
         if (self.menu != null) return &.{};
         if (self.diff_view) |*view| {
             const arena = self.frame_arena.allocator();
@@ -2287,7 +2355,7 @@ pub const App = struct {
 
         const arena = self.frame_arena.allocator();
         var hints: std.ArrayList(Hint) = .empty;
-        const write: ?Hint = if (self.hasChanges())
+        const write: ?Hint = if (self.hasChanges() or self.merge.active)
             .{ .key = "c", .label = "commit", .action = .commit }
         else if (self.canPush())
             .{ .key = "p", .label = "push", .action = .push }
@@ -2299,13 +2367,23 @@ pub const App = struct {
                 .{ .label = if (tiny) "go" else "go to commit", .action = .activate },
                 .{ .label = "graph", .action = .toggle_focus },
                 .{ .label = "more", .action = .more },
-            } else &.{
-                .{ .key = "enter", .label = "go to commit", .action = .activate },
-                .{ .key = "s", .label = "switch", .action = .switch_branch },
-                .{ .key = "m", .label = "merge", .action = .merge_branch },
-                .{ .key = "x", .label = "delete", .action = .discard },
-                .{ .key = ".", .label = "more", .action = .more },
-                .{ .key = "esc", .label = "close", .action = .toggle_focus },
+            } else &.{.{ .key = "enter", .label = "go to commit", .action = .activate }}) catch return &.{};
+            if (!compact) {
+                hints.appendSlice(arena, self.branchActions()) catch return &.{};
+                hints.appendSlice(arena, &.{
+                    .{ .key = ".", .label = "more", .action = .more },
+                    .{ .key = "esc", .label = "close", .action = .toggle_focus },
+                }) catch return &.{};
+            }
+            return hints.items;
+        }
+
+        if (compact and self.focus == .files) {
+            if (self.hasChanges() or self.merge.active) hints.append(arena, .{ .label = "commit", .action = .commit }) catch return &.{};
+            hints.appendSlice(arena, &.{
+                .{ .label = "diff", .action = .activate },
+                .{ .label = "graph", .action = .toggle_focus },
+                .{ .label = "more", .action = .more },
             }) catch return &.{};
             return hints.items;
         }
@@ -2332,7 +2410,7 @@ pub const App = struct {
         } else {
             hints.append(arena, .{ .key = "enter", .label = "open diff", .action = .activate }) catch return &.{};
             if (self.filesAvailable()) hints.append(arena, .{ .key = "→", .label = "files", .action = .focus_files }) catch return &.{};
-            hints.appendSlice(arena, self.rowActions()) catch return &.{};
+            if (self.layout.detail_width > 0) hints.appendSlice(arena, self.rowActions()) catch return &.{};
         }
         if (self.hasChanges() or self.merge.active) hints.append(arena, .{ .key = "c", .label = "commit", .action = .commit }) catch return &.{};
         if (self.merge.active) {
@@ -2341,14 +2419,15 @@ pub const App = struct {
             if (self.canPush()) hints.append(arena, .{ .key = "p", .label = "push", .action = .push }) catch return &.{};
             hints.append(arena, .{ .key = "u", .label = "pull", .action = .pull }) catch return &.{};
         }
-        hints.append(arena, .{ .key = "tab", .label = "branches", .action = .toggle_focus }) catch return &.{};
+        if (self.focus == .graph) hints.append(arena, .{ .key = "tab", .label = "branches", .action = .toggle_focus }) catch return &.{};
         hints.append(arena, .{ .key = ".", .label = "more", .action = .more }) catch return &.{};
         return hints.items;
     }
 
     fn drawTabBar(self: *App, win: Window) void {
         const top = self.layout.footer_row;
-        const bar = win.child(.{ .y_off = top, .height = 3 });
+        const bar = win.child(.{ .y_off = top, .height = self.layout.footer_height });
+        const row = bar.height / 2;
         const bg = .default;
         bar.fill(.{ .style = .{ .bg = bg } });
 
@@ -2372,7 +2451,7 @@ pub const App = struct {
                 const start = if (weighted) next_start else index * cell;
                 const end = if (index + 1 == count) bar.width else if (weighted) start + bar.gwidth(hint.label) + (if (index > 0) @as(u16, 1) else 0) + padding else start + cell;
                 next_start = end;
-                if (index > 0) bar.writeCell(start, 1, .{
+                if (index > 0) bar.writeCell(start, row, .{
                     .char = .{ .grapheme = "│", .width = 1 },
                     .style = .{ .fg = self.theme.line(), .bg = bg },
                 });
@@ -2380,14 +2459,14 @@ pub const App = struct {
                 const room = end - start - lead;
                 const label = fit(self.frame_arena.allocator(), bar, hint.label, room);
                 const label_x = start + lead + (room -| bar.gwidth(label)) / 2;
-                _ = put(bar, label_x, 1, room, label, .{
+                _ = put(bar, label_x, row, room, label, .{
                     .fg = if (index == 0) self.theme.accent() else .default,
                     .bg = bg,
                     .bold = index == 0,
                 });
                 const action = hint.action orelse continue;
                 if (self.hit_count >= self.hits.len) continue;
-                self.hits[self.hit_count] = .{ .start = start, .end = end, .row = top, .last_row = top + 2, .action = action };
+                self.hits[self.hit_count] = .{ .start = start, .end = end, .row = top, .last_row = top + bar.height - 1, .action = action };
                 self.hit_count += 1;
             }
         }
@@ -2396,7 +2475,7 @@ pub const App = struct {
         if (text.len == 0) return;
         const room = bar.width -| 2;
         const shown = fit(self.frame_arena.allocator(), bar, text, room);
-        _ = put(bar, 1 + (room -| bar.gwidth(shown)) / 2, 0, room, shown, .{
+        _ = put(win, 1 + (room -| bar.gwidth(shown)) / 2, if (row == 0) top - 1 else top, room, shown, .{
             .fg = if (self.message_error) self.theme.negative() else self.theme.muted(),
             .bg = bg,
             .bold = self.message_error,
@@ -2404,17 +2483,28 @@ pub const App = struct {
     }
 
     fn drawFooter(self: *App, win: Window) void {
-        if (self.layout.footer_height == 3) return self.drawTabBar(win);
+        if (win.width < two_line_width) return self.drawTabBar(win);
         const bar = win.child(.{ .y_off = win.height - 1, .height = 1 });
         const bg = .default;
         bar.fill(.{ .style = .{ .bg = bg } });
 
         const buttons = self.layout.compact;
         var col: u16 = 1;
-        const base = self.hit_count;
-        for (self.footerHints(bar.width), 0..) |hint, index| {
+        const hints = self.footerHints(bar.width);
+        var needed: usize = 2;
+        for (hints) |hint| {
+            if (hint.key) |key| needed += bar.gwidth(key) + 1;
+            needed += bar.gwidth(hint.label);
+        }
+        const gap = @min(3, (bar.width -| needed) / @max(1, hints.len -| 1));
+        const separator = switch (gap) {
+            3 => if (buttons) " │ " else "   ",
+            2 => "  ",
+            else => " ",
+        };
+        for (hints, 0..) |hint, index| {
             if (index > 0) {
-                col = put(bar, col, 0, bar.width, if (buttons) " │ " else "   ", .{ .fg = self.theme.line(), .bg = bg });
+                col = put(bar, col, 0, bar.width, separator, .{ .fg = self.theme.line(), .bg = bg });
             }
             const start = col -| 1;
             if (hint.key) |key| {
@@ -2433,22 +2523,15 @@ pub const App = struct {
 
         const text = self.message();
         if (text.len == 0) return;
-        if (self.message_error) {
-            bar.fill(.{ .style = .{ .bg = bg } });
-            self.hit_count = base;
-            const room = bar.width -| 2;
-            _ = put(bar, 1, 0, room, fit(self.frame_arena.allocator(), bar, text, room), .{
-                .fg = self.theme.negative(),
-                .bg = bg,
-                .bold = true,
-            });
-            return;
-        }
         const width = bar.gwidth(text);
-        if (width + col + 2 >= bar.width) {
-            bar.fill(.{ .style = .{ .bg = bg } });
-            self.hit_count = base;
-            _ = put(bar, 1, 0, bar.width -| 2, text, .{ .bg = bg });
+        if (self.message_error or width + col + 2 >= bar.width) {
+            const room = bar.width -| 2;
+            const row = self.layout.footer_row - 1;
+            ui.fillRow(win, row, .{});
+            _ = put(win, 1, row, room, fit(self.frame_arena.allocator(), bar, text, room), .{
+                .fg = if (self.message_error) self.theme.negative() else self.theme.muted(),
+                .bold = self.message_error,
+            });
             return;
         }
         _ = put(bar, bar.width - width - 1, 0, bar.width, text, .{ .bg = bg });
@@ -2622,7 +2705,7 @@ pub const App = struct {
         _ = put(win, age_x, 0, age_width, "AGE", title_style);
 
         if (self.commits.len == 0) {
-            _ = put(win, 1, 2, win.width, "No commits yet.", .{ .fg = self.theme.muted() });
+            _ = put(win, 1, 2, win.width, if (self.filter().len > 0) "No matches." else "No commits yet.", .{ .fg = self.theme.muted() });
             return;
         }
 
@@ -2681,7 +2764,7 @@ pub const App = struct {
     fn drawCompactList(self: *App, win: Window) void {
         const arena = self.frame_arena.allocator();
         if (self.commits.len == 0) {
-            _ = put(win, 1, 1, win.width, "No commits yet.", .{ .fg = self.theme.muted() });
+            _ = put(win, 1, 1, win.width, if (self.filter().len > 0) "No matches." else "No commits yet.", .{ .fg = self.theme.muted() });
             return;
         }
 
@@ -2728,7 +2811,12 @@ pub const App = struct {
                 continue;
             }
 
-            _ = put(win, text_x, row, text_width, fit(arena, win, commit.subject, text_width), subject_style);
+            const subject = if (commit.kind == .changes and !self.merge.active) short: {
+                const current = self.currentWorktree() orelse break :short commit.subject;
+                const count = current.status.changes;
+                break :short std.fmt.allocPrint(arena, "{d} {s}", .{ count, if (count == 1) "change" else "changes" }) catch return;
+            } else commit.subject;
+            _ = put(win, text_x, row, text_width, fit(arena, win, subject, text_width), subject_style);
             self.drawLanesBelow(win, graph_x, row + 1, graph_width, lane_row, bg);
 
             var col = text_x;
@@ -2737,7 +2825,7 @@ pub const App = struct {
                 if (end > col) col = end + 1;
             }
             const note: []const u8 = switch (commit.kind) {
-                .changes => "not committed yet",
+                .changes => if (self.merge.active) "merge in progress" else "not committed yet",
                 else => if (col == text_x)
                     std.fmt.allocPrint(arena, "{s} · {s}", .{ commit.author, commit.age }) catch commit.age
                 else
@@ -2801,7 +2889,6 @@ pub const App = struct {
     }
 
     fn drawCard(self: *App, win: Window, origin_x: u16, origin_y: u16) void {
-        const arena = self.frame_arena.allocator();
         var x: u16 = 0;
         while (x < win.width) : (x += 1) {
             win.writeCell(x, 0, .{
@@ -2816,7 +2903,7 @@ pub const App = struct {
         var buttons_row: u16 = 0;
         if (commit.kind == .changes) {
             _ = put(win, 1, 1, width, "NOT COMMITTED YET", .{ .fg = self.theme.warning(), .bold = true });
-            if (win.width >= 30) _ = self.drawButtons(win, 1, origin_x, origin_y);
+            if (win.width >= 27) _ = self.drawButtons(win, 1, origin_x, origin_y);
         } else {
             const name: []const u8 = if (commit.kind == .stash) "stash" else commit.short();
             var col = put(win, 1, 1, width, name, .{ .fg = self.theme.accent(), .bold = true });
@@ -2836,8 +2923,26 @@ pub const App = struct {
             y += 1 + @as(u16, @min(subject_end.row, subject_rows - 1));
         }
 
+        self.drawCardFiles(win, y, origin_x, origin_y);
+    }
+
+    fn drawCardFiles(self: *App, win: Window, start: u16, origin_x: u16, origin_y: u16) void {
+        const arena = self.frame_arena.allocator();
         const details = self.details orelse return;
+        var y = start;
         if (y >= win.height) return;
+        const width = win.width - 2;
+        const active = self.focus == .files;
+        if (active and win.height >= 5) {
+            const commit = self.commits[self.selected];
+            const title = switch (commit.kind) {
+                .changes => "Uncommitted changes",
+                .stash => "Stash",
+                .commit => std.fmt.allocPrint(arena, "{s}  {s}", .{ commit.short(), commit.subject }) catch return,
+            };
+            _ = put(win, 1, y, width, fit(arena, win, title, width), .{ .bold = true });
+            y += 1;
+        }
         var added: u32 = 0;
         var deleted: u32 = 0;
         for (details.files) |file| {
@@ -2845,7 +2950,7 @@ pub const App = struct {
             deleted += file.deleted orelse 0;
         }
         const noun: []const u8 = if (details.files.len == 1) "file" else "files";
-        const left_out = if (commit.kind == .changes) @min(self.skipped.items.len, details.files.len) else 0;
+        const left_out = if (self.picking()) @min(self.skipped.items.len, details.files.len) else 0;
         const summary = if (left_out > 0)
             std.fmt.allocPrint(arena, "{d} of {d} {s}", .{ details.files.len - left_out, details.files.len, noun }) catch return
         else
@@ -2860,28 +2965,36 @@ pub const App = struct {
         self.layout.files_x = origin_x;
         self.layout.files_end = origin_x + win.width;
         self.layout.files_y = origin_y + y;
-        self.layout.files_first = 0;
+        const first = if (active) (self.file_selected + 1) -| (win.height - y) else 0;
+        self.layout.files_first = first;
         self.layout.files_rows = @intCast(@min(win.height - y, details.files.len));
-        const pick = commit.kind == .changes and !self.merge.active;
+        const pick = self.picking();
         self.layout.check_x = origin_x;
         self.layout.check_end = if (pick) origin_x + 3 else origin_x;
         self.layout.discard_x = if (pick and win.width >= 20) origin_x + win.width - 4 else 0;
 
-        for (details.files) |file| {
+        for (details.files[first..], first..) |file, index| {
             if (y >= win.height) break;
+            const selected = active and index == self.file_selected;
+            const bg: Color = if (selected) self.theme.selection(true) else .default;
+            if (selected) ui.fillRow(win, y, .{ .bg = bg });
             const skipped = pick and self.isSkipped(file.path);
-            if (self.layout.discard_x > 0) _ = put(win, win.width - 3, y, win.width, "✕", .{ .fg = self.theme.faint() });
-            if (commit.kind == .changes and self.hasConflict(file.path)) {
-                _ = put(win, 1, y, width, "!", .{ .fg = self.theme.negative(), .bold = true });
+            if (self.layout.discard_x > 0) _ = put(win, win.width - 3, y, win.width, "✕", .{ .fg = self.theme.faint(), .bg = bg });
+            if (self.onChanges() and self.hasConflict(file.path)) {
+                _ = put(win, 1, y, width, "!", .{ .fg = self.theme.negative(), .bold = true, .bg = bg });
             } else if (!pick) {
-                _ = put(win, 1, y, width, "›", .{ .fg = self.theme.accent() });
+                _ = put(win, 1, y, width, "›", .{ .fg = self.theme.accent(), .bg = bg });
             } else if (skipped) {
-                _ = put(win, 1, y, width, "○", .{ .fg = self.theme.faint() });
+                _ = put(win, 1, y, width, "○", .{ .fg = self.theme.faint(), .bg = bg });
             } else {
-                _ = put(win, 1, y, width, "✓", .{ .fg = self.theme.positive() });
+                _ = put(win, 1, y, width, "✓", .{ .fg = self.theme.positive(), .bg = bg });
             }
             const room = width -| (if (self.layout.discard_x > 0) @as(u16, 6) else 2);
-            _ = put(win, 3, y, room, tailFit(win, file.path, room), .{ .fg = if (skipped) self.theme.faint() else self.theme.muted() });
+            _ = put(win, 3, y, room, fit(arena, win, tailFit(win, file.path, room), room), .{
+                .fg = if (skipped) self.theme.faint() else if (selected) .default else self.theme.muted(),
+                .bg = bg,
+                .bold = selected,
+            });
             y += 1;
         }
     }
@@ -3023,6 +3136,7 @@ pub const App = struct {
             return;
         };
 
+        if (self.focus == .files and win.height < 13) return self.drawFiles(win, x, 2, width, details);
         _ = put(win, x, base, width, details.author, .{ .bold = true });
         _ = put(win, x, base + 1, width, details.email, .{ .fg = self.theme.muted() });
         _ = put(win, x, base + 2, width, details.date, .{ .fg = self.theme.muted() });
@@ -3030,14 +3144,15 @@ pub const App = struct {
         const subject, const body = std.mem.cutScalar(u8, details.message, '\n') orelse .{ details.message, "" };
         var y: u16 = base + 4;
         if (y >= win.height) return;
-        const subject_area = win.child(.{ .x_off = x, .y_off = y, .width = width, .height = win.height - y });
+        const limit = if (self.focus == .files) win.height - 5 else win.height;
+        const subject_area = win.child(.{ .x_off = x, .y_off = y, .width = width, .height = limit - y });
         const subject_end = subject_area.print(&.{.{ .text = subject, .style = .{ .bold = true } }}, .{ .wrap = .word });
-        y += subject_end.row + 1;
+        y += @min(subject_end.row + 1, subject_area.height);
 
         const trimmed = std.mem.trim(u8, body, "\r\n");
-        if (trimmed.len > 0 and y + 1 < win.height) {
+        if (trimmed.len > 0 and y + 1 < limit) {
             y += 1;
-            const max_body: u16 = @min(win.height - y, 12);
+            const max_body: u16 = @min(limit - y, 12);
             const body_area = win.child(.{ .x_off = x, .y_off = y, .width = width, .height = max_body });
             const body_end = body_area.print(&.{.{ .text = trimmed }}, .{ .wrap = .word });
             y += @min(body_end.row + 1, max_body);
@@ -3142,4 +3257,110 @@ fn hasLocal(refs: []const git.Ref, remote: []const u8) bool {
         if (ref.kind == .local and std.mem.eql(u8, ref.name, name)) return true;
     }
     return false;
+}
+
+fn testApp(vx: *vaxis.Vaxis, width: u16, height: u16) !App {
+    const allocator = std.testing.allocator;
+    var app: App = .{
+        .gpa = allocator,
+        .io = std.testing.io,
+        .env = undefined,
+        .data_arena = .init(allocator),
+        .frame_arena = .init(allocator),
+        .details_arena = .init(allocator),
+        .diff_arena = .init(allocator),
+        .filter_arena = .init(allocator),
+        .repo = .{ .root = "/shop", .io = std.testing.io },
+        .rex = .{ .io = std.testing.io, .block = null },
+        .vx = vx,
+        .worktrees = &.{.{ .path = "/shop", .branch = "main", .status = .{ .changes = 8, .ahead = 2 } }},
+    };
+    errdefer app.deinit();
+    vx.screen = try vaxis.Screen.init(app.data_arena.allocator(), .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
+    return app;
+}
+
+fn findText(win: Window, row: u16, text: []const u8) !u16 {
+    var col: u16 = 0;
+    outer: while (col < win.width) : (col += 1) {
+        var offset: u16 = 0;
+        var it: std.unicode.Utf8Iterator = .{ .bytes = text, .i = 0 };
+        while (it.nextCodepointSlice()) |glyph| {
+            const cell = win.readCell(col + offset, row) orelse break :outer;
+            if (!std.mem.eql(u8, cell.char.grapheme, glyph)) continue :outer;
+            offset += cell.char.width;
+        }
+        return col;
+    }
+    std.debug.print("missing '{s}' on row {d} at {d}x{d}\n", .{ text, row, win.width, win.height });
+    return error.MissingText;
+}
+
+test "only visible dialog buttons respond, including over the touch bar" {
+    for ([_]u16{ 27, 45, 80, 120 }) |width| {
+        var vx: vaxis.Vaxis = undefined;
+        var app = try testApp(&vx, width, 20);
+        defer app.deinit();
+        app.input = .{ .kind = .discard };
+        app.input.?.setSubject("src/checkout.ts");
+        app.draw();
+        const win = vx.window();
+        const cancel = try findText(win, 19, "Cancel");
+        const submit = try findText(win, 19, "Discard");
+        try std.testing.expectEqual(Action.cancel, app.hitAt(cancel, 19).?);
+        try std.testing.expectEqual(Action.submit, app.hitAt(submit, 19).?);
+        try std.testing.expectEqual(null, app.hitAt(cancel, 18));
+        try std.testing.expectEqual(null, app.hitAt(9, 0));
+        try app.handleMouse(.{ .col = @intCast(cancel), .row = 19, .button = .left, .mods = .{}, .type = .press });
+        try std.testing.expect(app.input == null);
+        app.input = .{ .kind = .branch };
+        app.draw();
+        const create = try findText(win, 19, "Create");
+        try app.handleMouse(.{ .col = @intCast(create), .row = 19, .button = .left, .mods = .{}, .type = .press });
+        app.draw();
+        _ = try findText(win, 18, "type a name first");
+    }
+}
+
+test "the search chip stays clear of status and empty results differ from empty history" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 27, 20);
+    defer app.deinit();
+    app.draw();
+    _ = try findText(vx.window(), 2, "No commits yet.");
+    try app.setFilter("search");
+    app.draw();
+    const chip = try findText(vx.window(), 0, "search ✕");
+    try std.testing.expectEqual(Action.clear_search, app.hitAt(chip, 0).?);
+    _ = try findText(vx.window(), 2, "No matches.");
+}
+
+test "files scroll to the last change at every width and return to the same graph row" {
+    var files: [25]git.FileChange = @splat(.{ .path = "first", .added = 1, .deleted = 0 });
+    files[24].path = "last";
+    for ([_]u16{ 27, 45, 60, 84, 109, 110, 120 }) |width| {
+        var vx: vaxis.Vaxis = undefined;
+        var app = try testApp(&vx, width, 20);
+        defer app.deinit();
+        app.commits = &.{.{ .hash = "", .kind = .changes, .parents = &.{}, .author = "", .age = "", .refs = &.{}, .subject = "changes" }};
+        app.all_commits = app.commits;
+        app.lanes = .{ .rows = &.{.{ .cells = &.{}, .lane = 0 }}, .width = 1 };
+        app.details_index = 0;
+        app.details = .{ .files = &files, .author = "", .email = "", .message = "", .date = "" };
+        app.draw();
+        try app.handleKey(.{ .codepoint = Key.right });
+        app.draw();
+        try app.handleKey(.{ .codepoint = Key.end });
+        try app.handleKey(.{ .codepoint = Key.space });
+        app.draw();
+        try std.testing.expect(app.isSkipped("last"));
+        _ = try findText(vx.window(), app.layout.files_y + app.layout.files_rows - 1, "last");
+        _ = try findText(vx.window(), if (width < 60) 18 else 19, "more");
+        try app.handleKey(.{ .codepoint = Key.left });
+        try std.testing.expectEqual(Focus.graph, app.focus);
+        try std.testing.expectEqual(0, app.selected);
+        app.commits = &.{.{ .hash = "1234567", .parents = &.{}, .author = "", .age = "", .refs = &.{.{ .kind = .local, .name = "topic" }}, .subject = "topic" }};
+        app.draw();
+        _ = try findText(vx.window(), if (width < 60) 18 else 19, "more");
+    }
 }
