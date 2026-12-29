@@ -390,7 +390,7 @@ pub const App = struct {
         }
         var fetcher: ?std.Io.Future(void) = null;
         if (self.start == .browse) {
-            fetcher = self.io.concurrent(App.fetchInBackground, .{ self.repo, @as(*anyopaque, self) }) catch null;
+            fetcher = self.io.concurrent(App.fetchInBackground, .{ self.backgroundRepo(), @as(*anyopaque, self) }) catch null;
         }
         defer if (fetcher) |*task| task.cancel(self.io);
         var remote_task: ?std.Io.Future(void) = null;
@@ -498,6 +498,13 @@ pub const App = struct {
                 break;
             }
         }
+    }
+
+    fn backgroundRepo(self: *const App) git.Repo {
+        var repo = self.repo;
+        repo.config = null;
+        repo.remote_heads = null;
+        return repo;
     }
 
     fn askRemote(self: *App) void {
@@ -621,17 +628,20 @@ pub const App = struct {
         self.details = null;
         self.details_index = null;
         self.merge = .{};
+        self.repo.config = null;
+        self.repo.remote_heads = null;
         _ = self.data_arena.reset(.retain_capacity);
         const arena = self.data_arena.allocator();
 
-        self.merge = try self.repo.mergeState(arena);
+        const loaded = try self.repo.snapshot(arena, log_limit);
+        self.merge = loaded.merge;
+        self.worktrees = loaded.worktrees;
+        self.branches = loaded.branches;
+        self.remotes = loaded.remotes;
+        self.repo.config = loaded.config;
+        self.repo.remote_heads = loaded.remote_heads;
 
-        self.worktrees = try self.repo.worktrees(arena);
-        self.branches = try self.repo.branches(arena);
-        self.remotes = try self.repo.remoteBranches(arena, self.branches);
-
-        const logged = try self.repo.log(arena, log_limit);
-        const history = try git.withStashes(arena, logged, try self.repo.stashes(arena));
+        const history = try git.withStashes(arena, loaded.commits, loaded.stashes);
         self.commits = try self.withChanges(arena, history);
         try self.dropStaleSkips(arena);
         const nodes = try arena.alloc(graph.Node, self.commits.len);

@@ -101,6 +101,8 @@ pub const Repo = struct {
     io: Io,
     root: []const u8,
     env: ?*const std.process.Environ.Map = null,
+    config: ?[]const u8 = null,
+    remote_heads: ?[]const u8 = null,
 
     pub fn commitAll(self: Repo, arena: Allocator, message: []const u8) Error!Outcome {
         const staged = try self.act(arena, &.{ "git", "add", "-A" });
@@ -176,7 +178,7 @@ pub const Repo = struct {
     }
 
     pub fn mergeState(self: Repo, arena: Allocator) Error!Merge {
-        _ = run(arena, self.io, self.root, &.{ "git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD" }) catch |err| switch (err) {
+        _ = run(arena, self.io, self.root, &merge_argv) catch |err| switch (err) {
             error.GitFailed => return .{},
             else => |e| return e,
         };
@@ -339,13 +341,12 @@ pub const Repo = struct {
 
     pub fn mainBranch(self: Repo, arena: Allocator, remote: []const u8) Error!?[]const u8 {
         const ref = try std.fmt.allocPrint(arena, "refs/remotes/{s}/HEAD", .{remote});
+        if (self.remote_heads) |list| return remoteHead(list, ref, remote);
         const out = run(arena, self.io, self.root, &.{ "git", "symbolic-ref", "--quiet", "--short", ref }) catch |err| switch (err) {
             error.GitFailed => return null,
             else => |e| return e,
         };
-        const name = std.mem.trim(u8, out, "\r\n ");
-        if (name.len <= remote.len + 1 or !std.mem.startsWith(u8, name, remote) or name[remote.len] != '/') return null;
-        return name[remote.len + 1 ..];
+        return branchOf(std.mem.trim(u8, out, "\r\n "), remote);
     }
 
     pub fn lastSubject(self: Repo, arena: Allocator) Error![]const u8 {
@@ -357,6 +358,7 @@ pub const Repo = struct {
     }
 
     pub fn setting(self: Repo, arena: Allocator, key: []const u8) Error!?[]const u8 {
+        if (self.config) |list| return configValue(list, key);
         const out = run(arena, self.io, self.root, &.{ "git", "config", "--get", key }) catch |err| switch (err) {
             error.GitFailed => return null,
             else => |e| return e,
@@ -452,9 +454,7 @@ pub const Repo = struct {
         const list = try parseWorktrees(arena, out);
         for (list) |*wt| {
             if (wt.bare) continue;
-            const status = run(arena, self.io, wt.path, &.{
-                "git", "status", "--porcelain=v2", "--branch", "--untracked-files=all",
-            }) catch continue;
+            const status = run(arena, self.io, wt.path, &status_argv) catch continue;
             wt.status = parseStatus(status);
         }
         return list;
@@ -477,11 +477,88 @@ pub const Repo = struct {
         return current;
     }
 
+    pub fn snapshot(self: Repo, arena: Allocator, limit: u32) Error!Snapshot {
+        var limit_buf: [16]u8 = undefined;
+        const limit_arg = std.fmt.bufPrint(&limit_buf, "{d}", .{limit}) catch unreachable;
+        var merging: Job = .start(self.io, self.root, &merge_argv);
+        defer merging.drop(self.io);
+        var listed: Job = .start(self.io, self.root, &.{ "git", "worktree", "list", "--porcelain" });
+        defer listed.drop(self.io);
+        var heads: Job = .start(self.io, self.root, &branches_argv);
+        defer heads.drop(self.io);
+        var remotes: Job = .start(self.io, self.root, &remotes_argv);
+        defer remotes.drop(self.io);
+        var logged: Job = .start(self.io, self.root, &.{
+            "git", "log",     "--exclude=refs/stash", "--all", "--date-order", "--decorate=full",
+            "-n",  limit_arg, log_format,             "HEAD",
+        });
+        defer logged.drop(self.io);
+        var stashed: Job = .start(self.io, self.root, &stash_argv);
+        defer stashed.drop(self.io);
+        var settings: Job = .start(self.io, self.root, &.{ "git", "config", "--list", "-z" });
+        defer settings.drop(self.io);
+        var pointing: Job = .start(self.io, self.root, &.{ "git", "for-each-ref", "--format=%(refname)\x1f%(symref:short)", "refs/remotes/*/HEAD" });
+        defer pointing.drop(self.io);
+
+        const list = try parseWorktrees(arena, try listed.finish(arena, self.io));
+        const jobs = try arena.alloc(Job, list.len);
+        for (jobs) |*job| job.* = .{};
+        defer for (jobs) |*job| job.drop(self.io);
+        for (list, jobs) |wt, *job| {
+            if (!wt.bare) job.* = .start(self.io, wt.path, &status_argv);
+        }
+
+        const merge_head = merging.finish(arena, self.io);
+        const local = try parseBranches(arena, try heads.finish(arena, self.io));
+        const remote = try parseRemoteBranches(arena, try remotes.finish(arena, self.io), local);
+        const commits = try parseLog(arena, logged.finish(arena, self.io) catch |err| switch (err) {
+            error.GitFailed => "",
+            else => |e| return e,
+        });
+        const stash_list = try parseStashes(arena, stashed.finish(arena, self.io) catch |err| switch (err) {
+            error.GitFailed => "",
+            else => |e| return e,
+        });
+        const config: ?[]const u8 = settings.finish(arena, self.io) catch |err| switch (err) {
+            error.GitFailed => null,
+            else => |e| return e,
+        };
+        const remote_heads: ?[]const u8 = pointing.finish(arena, self.io) catch |err| switch (err) {
+            error.GitFailed => null,
+            else => |e| return e,
+        };
+        for (list, jobs) |*wt, *job| {
+            if (wt.bare) continue;
+            wt.status = parseStatus(job.finish(arena, self.io) catch continue);
+        }
+        var merge: Merge = .{};
+        if (merge_head) |_| {
+            merge = try self.mergeState(arena);
+        } else |err| switch (err) {
+            error.GitFailed => {},
+            else => |e| return e,
+        }
+        return .{
+            .merge = merge,
+            .worktrees = list,
+            .branches = local,
+            .remotes = remote,
+            .commits = commits,
+            .stashes = stash_list,
+            .config = config,
+            .remote_heads = remote_heads,
+        };
+    }
+
     pub fn stashes(self: Repo, arena: Allocator) Error![]Commit {
-        const out = run(arena, self.io, self.root, &.{ "git", "stash", "list", log_format }) catch |err| switch (err) {
+        const out = run(arena, self.io, self.root, &stash_argv) catch |err| switch (err) {
             error.GitFailed => return &.{},
             else => |e| return e,
         };
+        return parseStashes(arena, out);
+    }
+
+    fn parseStashes(arena: Allocator, out: []const u8) Allocator.Error![]Commit {
         const list = try parseLog(arena, out);
         for (list) |*stash| {
             stash.kind = .stash;
@@ -493,32 +570,29 @@ pub const Repo = struct {
     }
 
     pub fn branches(self: Repo, arena: Allocator) Error![]Branch {
-        const out = try run(arena, self.io, self.root, &.{
-            "git",         "for-each-ref", "--sort=-committerdate",
-            branch_format, "refs/heads",
-        });
-        return parseBranches(arena, out);
+        return parseBranches(arena, try run(arena, self.io, self.root, &branches_argv));
     }
 
     pub fn remoteBranches(self: Repo, arena: Allocator, local: []const Branch) Error![]Branch {
-        const out = try run(arena, self.io, self.root, &.{
-            "git",                                        "for-each-ref", "--sort=-committerdate",
-            "--format=%(refname:short)\x1f%(objectname)", "refs/remotes",
-        });
-        return parseRemoteBranches(arena, out, local);
+        return parseRemoteBranches(arena, try run(arena, self.io, self.root, &remotes_argv), local);
     }
 
     pub fn changes(self: Repo, arena: Allocator) Error!Details {
         var files: std.ArrayList(FileChange) = .empty;
-        const tracked = try run(arena, self.io, self.root, &.{
-            "git", "diff", "--numstat", "-z", "--no-renames", try self.base(arena), "--",
-        });
+        var others: Job = .start(self.io, self.root, &.{ "git", "ls-files", "--others", "--exclude-standard", "-z" });
+        defer others.drop(self.io);
+        var against_head: Job = .start(self.io, self.root, &.{ "git", "diff", "--numstat", "-z", "--no-renames", "HEAD", "--" });
+        defer against_head.drop(self.io);
+        const tracked = against_head.finish(arena, self.io) catch |err| switch (err) {
+            error.GitFailed => try run(arena, self.io, self.root, &.{
+                "git", "diff", "--numstat", "-z", "--no-renames", try self.base(arena), "--",
+            }),
+            else => |e| return e,
+        };
         var records = std.mem.tokenizeScalar(u8, tracked, 0);
         while (records.next()) |record| try parseNumstat(arena, record, &files);
 
-        const untracked = try run(arena, self.io, self.root, &.{
-            "git", "ls-files", "--others", "--exclude-standard", "-z",
-        });
+        const untracked = try others.finish(arena, self.io);
         var paths = std.mem.tokenizeScalar(u8, untracked, 0);
         while (paths.next()) |path| {
             try files.append(arena, .{ .added = self.lineCount(arena, path), .deleted = 0, .path = path });
@@ -631,6 +705,106 @@ pub const Repo = struct {
         return parseDetails(arena, out);
     }
 };
+
+const merge_argv = [_][]const u8{ "git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD" };
+const status_argv = [_][]const u8{ "git", "status", "--porcelain=v2", "--branch", "--untracked-files=all" };
+const stash_argv = [_][]const u8{ "git", "stash", "list", log_format };
+const branches_argv = [_][]const u8{ "git", "for-each-ref", "--sort=-committerdate", branch_format, "refs/heads" };
+const remotes_argv = [_][]const u8{
+    "git",                                        "for-each-ref", "--sort=-committerdate",
+    "--format=%(refname:short)\x1f%(objectname)", "refs/remotes",
+};
+
+pub const Snapshot = struct {
+    merge: Merge = .{},
+    worktrees: []Worktree,
+    branches: []Branch,
+    remotes: []Branch,
+    commits: []Commit,
+    stashes: []Commit,
+    config: ?[]const u8,
+    remote_heads: ?[]const u8,
+};
+
+const Job = struct {
+    child: ?std.process.Child = null,
+    failure: ?std.process.SpawnError = null,
+
+    fn start(io: Io, cwd: []const u8, argv: []const []const u8) Job {
+        const child = std.process.spawn(io, .{
+            .argv = argv,
+            .cwd = .{ .path = cwd },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }) catch |err| return .{ .failure = err };
+        return .{ .child = child };
+    }
+
+    fn finish(job: *Job, arena: Allocator, io: Io) Error![]u8 {
+        if (job.failure) |err| return err;
+        const child = &(job.child orelse return error.GitFailed);
+        var buffer: [4096]u8 = undefined;
+        var reader = child.stdout.?.readerStreaming(io, &buffer);
+        const out = reader.interface.allocRemaining(arena, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.GitFailed,
+        };
+        const term = child.wait(io) catch return error.GitFailed;
+        job.child = null;
+        switch (term) {
+            .exited => |code| if (code != 0) return error.GitFailed,
+            else => return error.GitFailed,
+        }
+        return out;
+    }
+
+    fn drop(job: *Job, io: Io) void {
+        if (job.child) |*child| child.kill(io);
+        job.child = null;
+    }
+};
+
+fn branchOf(name: []const u8, remote: []const u8) ?[]const u8 {
+    if (name.len <= remote.len + 1 or !std.mem.startsWith(u8, name, remote) or name[remote.len] != '/') return null;
+    return name[remote.len + 1 ..];
+}
+
+pub fn remoteHead(list: []const u8, ref: []const u8, remote: []const u8) ?[]const u8 {
+    var lines = std.mem.tokenizeAny(u8, list, "\r\n");
+    while (lines.next()) |line| {
+        const name, const target = std.mem.cutScalar(u8, line, '\x1f') orelse continue;
+        if (std.mem.eql(u8, name, ref)) return branchOf(target, remote);
+    }
+    return null;
+}
+
+test "the main branch of a remote is read from the listed remote heads" {
+    const list = "refs/remotes/origin/HEAD\x1forigin/main\nrefs/remotes/fork/HEAD\x1ffork/release/1\n";
+    try std.testing.expectEqualStrings("main", remoteHead(list, "refs/remotes/origin/HEAD", "origin").?);
+    try std.testing.expectEqualStrings("release/1", remoteHead(list, "refs/remotes/fork/HEAD", "fork").?);
+    try std.testing.expectEqual(null, remoteHead(list, "refs/remotes/other/HEAD", "other"));
+}
+
+pub fn configValue(list: []const u8, key: []const u8) ?[]const u8 {
+    var found: ?[]const u8 = null;
+    var entries = std.mem.tokenizeScalar(u8, list, 0);
+    while (entries.next()) |entry| {
+        const name, const value = std.mem.cutScalar(u8, entry, '\n') orelse .{ entry, "" };
+        if (!std.mem.eql(u8, name, key)) continue;
+        const text = std.mem.trim(u8, value, "\r\n ");
+        found = if (text.len == 0) null else text;
+    }
+    return found;
+}
+
+test "a setting is read from the listed configuration and the last value wins" {
+    const list = "core.bare\nfalse\x00branch.main.remote\nupstream\x00gitte.forge\ngitlab\x00branch.main.remote\norigin\x00empty.key\x00";
+    try std.testing.expectEqualStrings("origin", configValue(list, "branch.main.remote").?);
+    try std.testing.expectEqualStrings("gitlab", configValue(list, "gitte.forge").?);
+    try std.testing.expectEqual(null, configValue(list, "empty.key"));
+    try std.testing.expectEqual(null, configValue(list, "remote.origin.url"));
+}
 
 const branch_format = "--format=%(HEAD)\x1f%(refname:short)\x1f%(objectname)\x1f%(upstream:short)\x1f%(upstream:track,nobracket)";
 

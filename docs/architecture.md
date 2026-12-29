@@ -27,6 +27,8 @@
 
 In the browse view `App.run` loads the repository and the details of the first row before it switches to the alternate screen, and draws the first frame as soon as the terminal has answered the capability queries. Loading after the switch left the screen empty for the whole load, about 175 ms in the demo repository against about 7 ms now (measured on 2026-12-29 with a debug build and a simulated terminal that answers at once). The load time itself is unchanged; it passes while the shell is still visible.
 
+The load itself starts its Git calls together instead of one after the other. Starting `git` costs about 5 ms each time, far more than the commands need, and a reload used to make about 20 calls in a row. `Repo.snapshot` starts the calls for merge state, worktrees, branches, remote branches, log, stashes, the configuration and the remote `HEAD` references at once and reads their output afterwards, then the status of all worktrees at once. `Repo.changes` starts the diff against `HEAD` and the list of new files together and only asks whether `HEAD` exists when that diff fails. The settings (`gitte.forge`, the remote of a branch, its URL) and the main branch of a remote are answered from the snapshot, held in `Repo.config` and `Repo.remote_heads` until the next reload; a copy of `Repo` for a background task clears both, because they point into the data arena. In the demo repository with six worktrees the Git calls before the first frame went from about 125 ms to about 23 ms (release build, measured on 2026-12-29). The first start of a freshly built binary takes about 250 ms longer on macOS, once per build.
+
 ## Graph layout
 
 Every row is a commit. A lane is a column that waits for a certain commit.
