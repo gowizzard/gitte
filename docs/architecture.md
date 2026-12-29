@@ -7,6 +7,8 @@
 | `src/git.zig` | calls `git` and parses log, worktrees, status, branches and commit details | only `std` |
 | `src/graph.zig` | computes the lanes of the graph from commits and their parents | only `std` |
 | `src/graph_view.zig` | draws the graph lines and the ends of the labels as graphics | libvaxis, graph, theme |
+| `src/mascot.zig`, `src/mascot_shapes.zig` | compute a frame of the moving logo in characters for any grid size; the shapes are the flattened paths of the logo | only `std` |
+| `src/knit.zig` | the command `gitte knit`, which shows that logo until a key is pressed | libvaxis, mascot, theme |
 | `src/diff.zig` | splits a patch into files with a status and lines with old and new line number | only `std` |
 | `src/forge.zig` | asks the HTTP API of GitLab or GitHub for the pipeline and the merge or pull request of a branch | only `std` |
 | `src/review.zig` | reads and writes the comments a person leaves on diff lines | only `std` |

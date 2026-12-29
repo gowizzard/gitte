@@ -11,6 +11,7 @@ Git client for the terminal with commit graph, worktrees and branches, built for
 - `gitte status|log|branches|diff|remote|request|review|commit|push|pull|fetch|switch|merge|delete|stash|discard|abort|revert|worktree --json`: the same actions without an interface, for agents
 - `gitte reload`, `gitte select REVISION`: control an open gitte
 - `gitte skill`, `gitte skill install [AGENT...]`: print the skill in `skills/gitte/SKILL.md` or install it for coding agents
+- `gitte knit`: shows the moving logo, for fun; deliberately not in the help and not in the interface. `src/mascot_shapes.zig` is exported from `src/logo.ts` of the website project and `src/mascot.zig` follows its `src/ascii.ts`
 
 ## Rules
 

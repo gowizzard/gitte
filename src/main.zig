@@ -68,6 +68,7 @@ pub fn main(init: std.process.Init) !void {
     const rest = args[1..];
     if (rest.len > 0 and std.mem.eql(u8, rest[0], "show")) return show(init, rest[1..]);
     if (rest.len > 0 and std.mem.eql(u8, rest[0], "skill")) return skill.run(init, rest[1..]);
+    if (rest.len > 0 and std.mem.eql(u8, rest[0], "knit")) return @import("knit.zig").run(init);
     if (rest.len > 0) {
         if (cli.find(rest[0])) |command| return cli.run(init, command, rest[1..]);
     }
@@ -217,6 +218,8 @@ test {
     _ = app_module;
     _ = @import("cli.zig");
     _ = @import("skill.zig");
+    _ = @import("knit.zig");
+    _ = @import("mascot.zig");
     _ = @import("control.zig");
     _ = @import("rex.zig");
     _ = @import("theme.zig");
