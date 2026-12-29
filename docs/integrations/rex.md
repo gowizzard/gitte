@@ -37,7 +37,7 @@ Block plugins (`rex.plugin`, `rex.block_type`) only exist from Server 1.1.0-prev
 
 ## Testing
 
-`rex capture` shows the text layer, including the node glyphs and rounded label ends. It omits the Kitty graphics that connect the glyphs inside their cells. Use `NO_COLOR=1` to check the text fallback. The tests in `graph_view.zig` and `app.zig` cover the line segments and their placements.
+`rex capture` shows the text layer, so the commit markers and the label text. It omits the Kitty graphics: the graph lines and the rounded label ends appear as spaces. Use `NO_COLOR=1` to check the text fallback. The tests in `graph_view.zig` and `app.zig` cover the line segments and their placements.
 
 ```sh
 rex split --json --focus=false --split=below --keep-open -c <repo> -- zig-out/bin/gitte

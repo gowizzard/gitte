@@ -6,7 +6,8 @@ const vaxis = @import("vaxis");
 const gitte = @import("gitte");
 const git = gitte.git;
 const graph = gitte.graph;
-const Links = @import("graph_view.zig").Links;
+const graph_view = @import("graph_view.zig");
+const Links = graph_view.Links;
 const forge = gitte.forge;
 const review = gitte.review;
 const Rex = @import("rex.zig").Rex;
@@ -234,7 +235,6 @@ const Layout = struct {
     files_y: u16 = 0,
     files_first: usize = 0,
     files_rows: u16 = 0,
-    discard_x: u16 = 0,
     check_x: u16 = 0,
     check_end: u16 = 0,
     compact: bool = false,
@@ -807,6 +807,7 @@ pub const App = struct {
             list.append(arena, .{ .key = "n", .label = "new branch", .action = .new_branch }) catch return &.{};
         } else if (self.focus == .files) {
             list.append(arena, .{ .key = "y", .label = "copy the file path", .action = .copy }) catch return &.{};
+            if (self.picking()) list.append(arena, .{ .key = "x", .label = "discard this file", .action = .discard, .danger = true }) catch return &.{};
         } else {
             list.append(arena, if (self.filter().len > 0)
                 .{ .key = "esc", .label = "show all commits again", .action = .clear_search }
@@ -1876,8 +1877,6 @@ pub const App = struct {
                     if (self.layout.detail_width > 0) self.focus = .files;
                     if (col >= self.layout.check_x and col < self.layout.check_end) {
                         try self.toggleFile(self.file_selected);
-                    } else if (self.layout.discard_x > 0 and col >= self.layout.discard_x) {
-                        self.confirmDiscard();
                     } else {
                         try self.openDiff(self.file_selected);
                     }
@@ -3006,7 +3005,6 @@ pub const App = struct {
         const pick = self.picking();
         self.layout.check_x = origin_x;
         self.layout.check_end = if (pick) origin_x + 3 else origin_x;
-        self.layout.discard_x = if (pick and win.width >= 20) origin_x + win.width - 4 else 0;
 
         for (details.files[first..], first..) |file, index| {
             if (y >= win.height) break;
@@ -3014,7 +3012,6 @@ pub const App = struct {
             const bg: Color = if (selected) self.theme.selection(true) else .default;
             if (selected) ui.fillRow(win, y, .{ .bg = bg });
             const skipped = pick and self.isSkipped(file.path);
-            if (self.layout.discard_x > 0) _ = put(win, win.width - 3, y, win.width, "✕", .{ .fg = self.theme.faint(), .bg = bg });
             if (self.onChanges() and self.hasConflict(file.path)) {
                 _ = put(win, 1, y, width, "!", .{ .fg = self.theme.negative(), .bold = true, .bg = bg });
             } else if (!pick) {
@@ -3024,7 +3021,7 @@ pub const App = struct {
             } else {
                 _ = put(win, 1, y, width, "✓", .{ .fg = self.theme.positive(), .bg = bg });
             }
-            const room = width -| (if (self.layout.discard_x > 0) @as(u16, 6) else 2);
+            const room = width -| 2;
             _ = put(win, 3, y, room, fit(arena, win, tailFit(win, file.path, room), room), .{
                 .fg = if (skipped) self.theme.faint() else if (selected) .default else self.theme.muted(),
                 .bg = bg,
@@ -3060,7 +3057,8 @@ pub const App = struct {
                 });
                 continue;
             }
-            const glyph: []const u8 = if (!cell.node) cell.glyph() else switch (kind) {
+            const drawn = self.links.image != null;
+            const glyph: []const u8 = if (!cell.node) (if (drawn) " " else cell.glyph()) else switch (kind) {
                 .commit => cell.glyph(),
                 .stash => "◇",
                 .changes => "○",
@@ -3069,7 +3067,7 @@ pub const App = struct {
                 .char = .{ .grapheme = glyph, .width = 1 },
                 .style = .{ .fg = .{ .rgb = self.theme.lane(cell.lane) }, .bg = bg, .bold = cell.node },
             });
-            if (cell.node) self.links.draw(win, x + index, y, cell);
+            self.links.draw(win, x + index, y, cell);
         }
         if (lane_row.cells.len > width * source_step and width > 0 and node_col != width - 1) win.writeCell(x + width - 1, y, .{
             .char = .{ .grapheme = "…", .width = 1 },
@@ -3088,8 +3086,6 @@ pub const App = struct {
         bg: Color,
     ) u16 {
         const arena = self.frame_arena.allocator();
-        const left = if (self.rex.available()) "\u{e0b6}" else "◖";
-        const right = if (self.rex.available()) "\u{e0b4}" else "◗";
         const remote_style: Style = .{ .fg = .{ .rgb = lane_color }, .bg = self.theme.tint(lane_color) };
         var col = start;
         for (refs) |ref| {
@@ -3105,7 +3101,7 @@ pub const App = struct {
                 .tag => .{ .fg = self.theme.warning(), .bg = self.theme.tint(self.theme.warning_rgb) },
             };
             const name = fit(arena, win, if (ref.kind == .stash) "stash" else ref.name, room);
-            col = put(win, col + gap, y, 1, left, .{ .fg = style.bg, .bg = bg });
+            col = self.drawCap(win, col + gap, y, style.bg, bg, .left);
             col = put(win, col, y, limit - col, prefix, style);
             col = put(win, col, y, room, name, style);
             var end_color = style.bg;
@@ -3113,15 +3109,24 @@ pub const App = struct {
                 if (pairedRemote(refs, ref.name)) |remote| {
                     const origin, _ = std.mem.cutScalar(u8, remote, '/') orelse unreachable;
                     if (col + win.gwidth(origin) + 2 <= limit) {
-                        col = put(win, col, y, 1, right, .{ .fg = style.bg, .bg = remote_style.bg });
+                        col = put(win, col, y, 1, " ", remote_style);
                         col = put(win, col, y, limit - col - 1, origin, remote_style);
                         end_color = remote_style.bg;
                     }
                 }
             }
-            col = put(win, col, y, 1, right, .{ .fg = end_color, .bg = bg });
+            col = self.drawCap(win, col, y, end_color, bg, .right);
         }
         return col;
+    }
+
+    fn drawCap(self: *App, win: Window, col: u16, y: u16, fill: Color, bg: Color, side: graph_view.Side) u16 {
+        const color = graph_view.rgb(fill, self.theme.bg);
+        const drawn = self.links.hasCap(color);
+        const glyph: []const u8 = if (drawn) " " else if (side == .left) "▐" else "▌";
+        win.writeCell(col, y, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = .{ .fg = fill, .bg = bg } });
+        if (drawn) self.links.cap(win, col, y, color, side);
+        return col + 1;
     }
 
     fn drawDetails(self: *App, win: Window) void {
@@ -3219,7 +3224,6 @@ pub const App = struct {
         const shift_x: u16 = if (marked) 2 else 0;
         self.layout.check_x = self.layout.detail_x;
         self.layout.check_end = if (pick) self.layout.detail_x + x + 2 else self.layout.detail_x;
-        self.layout.discard_x = if (pick and width > 24) self.layout.detail_x + x + width - 3 else 0;
 
         for (details.files[first..], first..) |file, index| {
             if (y >= win.height) break;
@@ -3235,7 +3239,6 @@ pub const App = struct {
                     .bg = bg,
                 });
             }
-            if (self.layout.discard_x > 0) _ = put(win, x + width - 2, y, 2, "✕", .{ .fg = self.theme.faint(), .bg = bg });
             const counts = if (file.added) |a|
                 std.fmt.allocPrint(arena, "+{d}", .{a}) catch return
             else
@@ -3246,7 +3249,7 @@ pub const App = struct {
                 _ = put(win, counts_col + 1, y, 6, text, .{ .fg = self.theme.negative(), .bg = bg });
             }
             const path_x = x + 12 + shift_x;
-            const path_room = width -| (12 + shift_x + (if (self.layout.discard_x > 0) @as(u16, 4) else 0));
+            const path_room = width -| (12 + shift_x);
             if (path_room > 0) _ = put(win, path_x, y, path_room, tailFit(win, file.path, path_room), .{
                 .fg = if (skipped) self.theme.faint() else .default,
                 .bg = bg,
@@ -3395,7 +3398,6 @@ test "rounded refs keep both ends, row background and paired remote" {
     var app = try testApp(&vx, 27, 20);
     defer vx.screen.deinit(std.testing.allocator);
     defer app.deinit();
-    app.rex.block = "block:test";
     const refs = [_]git.Ref{
         .{ .kind = .local, .name = "main", .head = true },
         .{ .kind = .remote, .name = "origin/main" },
@@ -3404,13 +3406,13 @@ test "rounded refs keep both ends, row background and paired remote" {
     const bg = app.theme.selection(true);
     const lane = app.theme.lane(1);
     const end = app.drawRefs(win, 0, 0, 27, &refs, lane, bg);
-    _ = try findText(win, 0, "\u{e0b6}✓ main\u{e0b4}origin\u{e0b4}");
+    _ = try findText(win, 0, "▐✓ main origin▌");
     try std.testing.expectEqual(15, end);
     try std.testing.expectEqualDeep(bg, win.readCell(0, 0).?.style.bg);
     try std.testing.expectEqualDeep(bg, win.readCell(end - 1, 0).?.style.bg);
     try std.testing.expectEqualDeep(app.theme.tint(lane), win.readCell(end - 1, 0).?.style.fg);
     try std.testing.expectEqual(7, app.drawRefs(win, 1, 0, 7, &refs, lane, bg));
-    _ = try findText(win, 1, "\u{e0b6}✓ ma…\u{e0b4}");
+    _ = try findText(win, 1, "▐✓ ma…▌");
     try std.testing.expectEqual(0, app.drawRefs(win, 2, 0, 4, &refs, lane, bg));
 }
 

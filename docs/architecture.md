@@ -6,7 +6,7 @@
 |---|---|---|
 | `src/git.zig` | calls `git` and parses log, worktrees, status, branches and commit details | only `std` |
 | `src/graph.zig` | computes the lanes of the graph from commits and their parents | only `std` |
-| `src/graph_view.zig` | draws line segments inside the cells that contain commit markers | libvaxis, graph, theme |
+| `src/graph_view.zig` | draws the graph lines and the ends of the labels as graphics | libvaxis, graph, theme |
 | `src/diff.zig` | splits a patch into files with a status and lines with old and new line number | only `std` |
 | `src/forge.zig` | asks the HTTP API of GitLab or GitHub for the pipeline and the merge or pull request of a branch | only `std` |
 | `src/review.zig` | reads and writes the comments a person leaves on diff lines | only `std` |
@@ -29,9 +29,9 @@ Every row is a commit. A lane is a column that waits for a certain commit.
 - Further parents (merges) join a lane that already waits for them, or get the first free lane.
 - When several lanes wait for the same commit, it takes the left one and the others join in its row.
 - The layout uses two cells per lane. When the graph would be clipped, the view drops the gaps between lanes on both rows. Each lane keeps its color.
-- A node keeps its incoming and outgoing edges even though its text glyph is a dot. With Kitty graphics, `Links` sends one compressed image containing the transparent line segments for each color and direction combination. Each node uses the matching crop over its glyph. The image is reused across frames and replaced when the theme changes between dark and light.
+- A node keeps its incoming and outgoing edges even though its text glyph is a dot. With Kitty graphics, `Links` sends one compressed image of tiles: every direction combination of a line in every lane color, once with a gap for the commit marker and once running through, plus the two ends of a label in every label color. Every cell of the graph that has an edge shows its tile, and the text under a line without a marker is a space. Drawing only the marker cells as graphics made the lines change thickness next to every commit, because the terminal draws its own box characters thinner (seen in Rex on 2026-12-29). A tile is as large as a cell in pixels when the terminal reports its size, so nothing is scaled; a line is an eighth of the cell width. The image is replaced when the cell size or a color changes.
 - Every row remembers in `below` which lanes continue under it. The narrow view uses this for the second row of a commit. Without graphics, including `NO_COLOR` and tmux placeholder mode, other views also leave a row for the connections when space allows. Search results have no edges.
-- Rounded labels use Powerline semicircles in Rex and Unicode semicircles elsewhere. Their outer background follows the selection. A local branch and its matching remote share one label when both fit.
+- A label ends in half a cell of its color on each side, so two labels next to each other keep a full cell of distance. With graphics the outer corners are rounded with a radius of a fifth of the cell height, without graphics the ends are the half blocks `▐` and `▌`. Full semicircles were tried first and made neighboring labels look glued together (feedback from Jonas Kwiedor, 2026-12-29). The background outside the ends follows the selection. A local branch and its matching remote share one label when both fit, with a straight edge between the two colors.
 
 ## Rows that are not commits
 
@@ -57,7 +57,7 @@ From 110 columns on the commit list is at most 150 columns wide, the rest goes t
 
 In the wide view the column with branches and tags is left of the graph and connected to the commit with a line in the color of the lane.
 
-The file list uses the same selection and scroll position logic at every width. Below 110 columns, focusing the files gives `drawCardFiles` the full body instead of the preview area. The graph selection stays in place. In the detail column, focusing the files reserves space for the list even when the commit message is long.
+The file list uses the same selection and scroll position logic at every width. Below 110 columns, focusing the files gives `drawCardFiles` the full body instead of the preview area. The graph selection stays in place. In the detail column, focusing the files reserves space for the list even when the commit message is long. A row has no discard icon: discarding is `x` on the selected file or `discard this file` under `more`, because a column of icons made the list look heavy and sat next to the tap target for the diff (decided with Jonas Kwiedor, 2026-12-29).
 
 ## The more list
 

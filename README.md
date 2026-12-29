@@ -51,7 +51,7 @@ gitte [PATH]
 
 Without `PATH`, `gitte` uses the repository of the current directory. At startup the row with the uncommitted changes is selected, with the affected files listed next to it.
 
-Follow the colored lines from a commit to its parents. Rounded labels mark branches and tags. A checkmark identifies the current branch. In Rex, lines extend into the commit markers. In text-only terminals, Gitte uses an extra row for the lines when space allows. Search results stay separate because the filter can hide commits between them.
+Follow the colored lines from a commit to its parents. Labels with slightly rounded ends mark branches and tags. A checkmark identifies the current branch. In Rex and other terminals with Kitty graphics, Gitte draws the lines and the label ends itself, so the lines keep one thickness and run into the commit markers. In text-only terminals, Gitte uses an extra row for the lines when space allows. Search results stay separate because the filter can hide commits between them.
 
 ### Viewing
 
@@ -128,7 +128,7 @@ Gitte asks the service directly and needs neither `glab` nor `gh`. It signs in w
 
 Click to select, the mouse wheel scrolls, the hints in the footer are buttons, and clicking a file opens its diff.
 
-Below 110 columns the card shows a preview of the files. Tap the file count, which ends in `all ›` when files are hidden, or press `→` for the whole list. `more` → `view all files` opens it as well. Scroll over the files to move through them. Tap a checkmark to change the selection, or a filename to see its diff. Press `←` or `Esc` to return to the graph.
+Below 110 columns the card shows a preview of the files. Tap the file count, which ends in `all ›` when files are hidden, or press `→` for the whole list. `more` → `view all files` opens it as well. Scroll over the files to move through them. Tap a checkmark to change the selection, or a filename to see its diff. To discard the changes to the selected file press `x` or pick `discard this file` under `more`; Gitte asks before it does. Press `←` or `Esc` to return to the graph.
 
 Below 84 columns the footer switches to tappable words. Tap `graph` to leave the file list. A second tap on the selected graph entry opens its diff. Below 60 columns each commit takes two lines. Actions that do not fit on the card are available under `more`.
 

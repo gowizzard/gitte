@@ -8,6 +8,7 @@ const cli = @import("cli.zig");
 const skill = @import("skill.zig");
 
 pub const panic = vaxis.Panic;
+pub const std_options: std.Options = .{ .log_level = .err };
 
 const version = @import("build_options").version;
 const show_label = "gitte show: ";

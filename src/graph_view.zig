@@ -3,34 +3,52 @@ const vaxis = @import("vaxis");
 const graph = @import("gitte").graph;
 const Theme = @import("theme.zig").Theme;
 
-const tile_width = 12;
-const tile_height = 24;
-const width = 16 * tile_width;
-const height: usize = Theme.lane_count * tile_height;
+pub const Size = struct { width: u16, height: u16 };
+pub const Side = enum { left, right };
+
+const fallback: Size = .{ .width = 12, .height = 24 };
+const line_columns = 32;
+const columns = line_columns + 2;
+const lanes = Theme.lane_count;
+const rows = lanes * 2 + 2;
+const samples = 4;
 
 pub const Links = struct {
     image: ?vaxis.Image = null,
-    dark: bool = true,
+    tile: Size = fallback,
+    colors: [rows][3]u8 = @splat(.{ 0, 0, 0 }),
     disabled: bool = false,
 
     pub fn prepare(self: *Links, alloc: std.mem.Allocator, vx: *vaxis.Vaxis, writer: *std.Io.Writer, theme: *const Theme) void {
         if (self.disabled or !vx.caps.kitty_graphics or vx.caps.no_color or vx.screen.image_placeholders) return;
-        if (self.image != null and self.dark == theme.dark) return;
+        const tile = cellSize(vx.screen.width_pix, vx.screen.height_pix, vx.screen.width, vx.screen.height);
+        const colors = palette(theme);
+        if (self.image != null and std.meta.eql(tile, self.tile) and std.meta.eql(colors, self.colors)) return;
         self.clear(vx, writer);
-        self.dark = theme.dark;
+        self.tile = tile;
+        self.colors = colors;
+        const width = @as(usize, columns) * tile.width;
+        const height = @as(usize, rows) * tile.height;
         const pixels = alloc.alloc([4]u8, width * height) catch return;
         defer alloc.free(pixels);
         for (0..height) |y| {
-            const color = theme.lane(@intCast(y / tile_height));
+            const row = y / tile.height;
+            const color = colors[row];
             for (0..width) |x| {
-                const alpha = coverage(@intCast(x / tile_width), x % tile_width, y % tile_height);
+                const column: u16 = @intCast(x / tile.width);
+                const alpha = if (column >= line_columns)
+                    capCoverage(if (column == line_columns) .left else .right, x % tile.width, y % tile.height, tile)
+                else if (row < lanes)
+                    coverage(@intCast(column % 16), column < 16, x % tile.width, y % tile.height, tile)
+                else
+                    0;
                 pixels[y * width + x] = .{ color[0], color[1], color[2], alpha };
             }
         }
         self.image = vx.transmit(alloc, writer, .{ .bytes = std.mem.sliceAsBytes(pixels) }, .{
             .format = .rgba,
-            .width = width,
-            .height = height,
+            .width = @intCast(width),
+            .height = @intCast(height),
             .compress = true,
         }) catch {
             self.disabled = true;
@@ -44,39 +62,193 @@ pub const Links = struct {
     }
 
     pub fn draw(self: Links, win: vaxis.Window, col: u16, row: u16, cell: graph.Cell) void {
-        const image = self.image orelse return;
         if (cell.edges() == 0) return;
+        const column = @as(u16, cell.edges()) + (if (cell.node) @as(u16, 0) else 16);
+        self.place(win, col, row, column, cell.lane % lanes);
+    }
+
+    pub fn hasCap(self: Links, color: [3]u8) bool {
+        return self.image != null and self.rowOf(color) != null;
+    }
+
+    pub fn cap(self: Links, win: vaxis.Window, col: u16, row: u16, color: [3]u8, side: Side) void {
+        const tile_row = self.rowOf(color) orelse return;
+        self.place(win, col, row, if (side == .left) line_columns else line_columns + 1, tile_row);
+    }
+
+    fn rowOf(self: Links, color: [3]u8) ?u16 {
+        for (self.colors, 0..) |known, index| {
+            if (std.mem.eql(u8, &known, &color)) return @intCast(index);
+        }
+        return null;
+    }
+
+    fn place(self: Links, win: vaxis.Window, col: u16, row: u16, column: u16, tile_row: u16) void {
+        const image = self.image orelse return;
         image.draw(win.child(.{ .x_off = col, .y_off = row, .width = 1, .height = 1 }), .{
             .scale = .fill,
             .clip_region = .{
-                .x = @as(u16, cell.edges()) * tile_width,
-                .y = (cell.lane % Theme.lane_count) * tile_height,
-                .width = tile_width,
-                .height = tile_height,
+                .x = column * self.tile.width,
+                .y = tile_row * self.tile.height,
+                .width = self.tile.width,
+                .height = self.tile.height,
             },
         }) catch return;
     }
 };
 
-fn coverage(edges: u4, x: usize, y: usize) u8 {
-    const dx = @abs(@as(i32, @intCast(x)) * 2 + 1 - tile_width);
-    const dy = @abs(@as(i32, @intCast(y)) * 2 + 1 - tile_height);
-    if (dx <= 1 and dy >= 7 and edges & @as(u4, if (y < tile_height / 2) 8 else 4) != 0) return 255;
-    if (dy <= 1 and dx >= 7 and edges & @as(u4, if (x < tile_width / 2) 2 else 1) != 0) return 255;
+fn cellSize(width_pix: u16, height_pix: u16, width: u16, height: u16) Size {
+    if (width == 0 or height == 0) return fallback;
+    const tile: Size = .{ .width = width_pix / width, .height = height_pix / height };
+    if (tile.width < 6 or tile.width > 48 or tile.height < 12 or tile.height > 96) return fallback;
+    return tile;
+}
+
+fn palette(theme: *const Theme) [rows][3]u8 {
+    var colors: [rows][3]u8 = undefined;
+    for (0..lanes) |index| {
+        const color = theme.lane(@intCast(index));
+        colors[index] = color;
+        colors[lanes + index] = rgb(theme.tint(color), theme.bg);
+    }
+    colors[lanes * 2] = rgb(theme.selection(false), theme.bg);
+    colors[lanes * 2 + 1] = rgb(theme.tint(theme.warning_rgb), theme.bg);
+    return colors;
+}
+
+pub fn rgb(color: vaxis.Cell.Color, default: [3]u8) [3]u8 {
+    return switch (color) {
+        .rgb => |value| value,
+        else => default,
+    };
+}
+
+fn thickness(tile: Size) u16 {
+    return @max(1, (tile.width + 4) / 8);
+}
+
+fn coverage(edges: u4, node: bool, x: usize, y: usize, tile: Size) u8 {
+    const t = thickness(tile);
+    const left = (tile.width - t) / 2;
+    const top = (tile.height - t) / 2;
+    const in_column = x >= left and x < left + t;
+    const in_row = y >= top and y < top + t;
+    const up = edges & 8 != 0;
+    const down = edges & 4 != 0;
+    const west = edges & 2 != 0;
+    const east = edges & 1 != 0;
+    if (node) {
+        const gap_x = tile.width / 2;
+        const gap_y = tile.height / 4;
+        if (in_column and up and y < (tile.height - gap_y) / 2) return 255;
+        if (in_column and down and y >= (tile.height + gap_y) / 2) return 255;
+        if (in_row and west and x < (tile.width - gap_x) / 2) return 255;
+        if (in_row and east and x >= (tile.width + gap_x) / 2) return 255;
+        return 0;
+    }
+    const vertical = up or down;
+    const horizontal = west or east;
+    if (vertical and horizontal and up != down and west != east) return corner(up, east, x, y, tile);
+    if (in_column and vertical and (!horizontal or (up and y < top + t) or (down and y >= top))) return 255;
+    if (in_row and horizontal and (!vertical or (west and x < left + t) or (east and x >= left))) return 255;
     return 0;
 }
 
+fn corner(up: bool, east: bool, x: usize, y: usize, tile: Size) u8 {
+    const t: f32 = @floatFromInt(thickness(tile));
+    const width: f32 = @floatFromInt(tile.width);
+    const height: f32 = @floatFromInt(tile.height);
+    const line_x = @as(f32, @floatFromInt((tile.width - thickness(tile)) / 2)) + t / 2;
+    const line_y = @as(f32, @floatFromInt((tile.height - thickness(tile)) / 2)) + t / 2;
+    const radius = @min(if (east) width - line_x else line_x, if (up) line_y else height - line_y);
+    const center_x = if (east) line_x + radius else line_x - radius;
+    const center_y = if (up) line_y - radius else line_y + radius;
+    var hits: u32 = 0;
+    for (0..samples) |sub_y| {
+        for (0..samples) |sub_x| {
+            const sx = @as(f32, @floatFromInt(x)) + (@as(f32, @floatFromInt(sub_x)) + 0.5) / samples;
+            const sy = @as(f32, @floatFromInt(y)) + (@as(f32, @floatFromInt(sub_y)) + 0.5) / samples;
+            const beyond_x = if (east) sx >= center_x else sx <= center_x;
+            const beyond_y = if (up) sy <= center_y else sy >= center_y;
+            const on_stem = beyond_y and @abs(sx - line_x) <= t / 2;
+            const on_arm = beyond_x and @abs(sy - line_y) <= t / 2;
+            const distance = @sqrt((sx - center_x) * (sx - center_x) + (sy - center_y) * (sy - center_y));
+            const on_arc = !beyond_x and !beyond_y and @abs(distance - radius) <= t / 2;
+            if (on_stem or on_arm or on_arc) hits += 1;
+        }
+    }
+    return @intCast(hits * 255 / (samples * samples));
+}
+
+fn capCoverage(side: Side, x: usize, y: usize, tile: Size) u8 {
+    const width: f32 = @floatFromInt(tile.width);
+    const height: f32 = @floatFromInt(tile.height);
+    const body: f32 = @floatFromInt((tile.width + 1) / 2);
+    const radius = @min(body, @max(2, height / 5));
+    var hits: u32 = 0;
+    for (0..samples) |sub_y| {
+        for (0..samples) |sub_x| {
+            const raw_x = @as(f32, @floatFromInt(x)) + (@as(f32, @floatFromInt(sub_x)) + 0.5) / samples;
+            const sy = @as(f32, @floatFromInt(y)) + (@as(f32, @floatFromInt(sub_y)) + 0.5) / samples;
+            const sx = (if (side == .left) raw_x else width - raw_x) - (width - body);
+            if (sx < 0) continue;
+            const edge_y = @min(sy, height - sy);
+            if (sx >= radius or edge_y >= radius) {
+                hits += 1;
+                continue;
+            }
+            const dx = radius - sx;
+            const dy = radius - edge_y;
+            if (dx * dx + dy * dy <= radius * radius) hits += 1;
+        }
+    }
+    return @intCast(hits * 255 / (samples * samples));
+}
+
 test "links reach exactly the edges of the node and leave its glyph visible" {
-    const middle = tile_width / 2;
-    const bottom = tile_height - 1;
+    const middle = fallback.width / 2;
+    const bottom = fallback.height - 1;
     const tip: graph.Cell = .{ .node = true, .down = true };
     const root: graph.Cell = .{ .node = true, .up = true };
     const fork: graph.Cell = .{ .node = true, .up = true, .down = true, .right = true };
-    try std.testing.expectEqual(0, coverage(tip.edges(), middle, 0));
-    try std.testing.expectEqual(255, coverage(tip.edges(), middle, bottom));
-    try std.testing.expectEqual(255, coverage(root.edges(), middle, 0));
-    try std.testing.expectEqual(0, coverage(root.edges(), middle, bottom));
-    try std.testing.expectEqual(0, coverage(fork.edges(), middle, tile_height / 2));
-    try std.testing.expectEqual(0, coverage(fork.edges(), 0, tile_height / 2));
-    try std.testing.expectEqual(255, coverage(fork.edges(), tile_width - 1, tile_height / 2));
+    try std.testing.expectEqual(0, coverage(tip.edges(), true, middle, 0, fallback));
+    try std.testing.expectEqual(255, coverage(tip.edges(), true, middle, bottom, fallback));
+    try std.testing.expectEqual(255, coverage(root.edges(), true, middle, 0, fallback));
+    try std.testing.expectEqual(0, coverage(root.edges(), true, middle, bottom, fallback));
+    try std.testing.expectEqual(0, coverage(fork.edges(), true, middle, fallback.height / 2, fallback));
+    try std.testing.expectEqual(0, coverage(fork.edges(), true, 0, fallback.height / 2, fallback));
+    try std.testing.expectEqual(255, coverage(fork.edges(), true, fallback.width - 1, fallback.height / 2, fallback));
+}
+
+test "lines between commits are as thick as the ones at a commit and meet at every edge" {
+    for ([_]Size{ fallback, .{ .width = 17, .height = 35 }, .{ .width = 9, .height = 18 } }) |tile| {
+        const middle = (tile.width - thickness(tile)) / 2;
+        const center = (tile.height - thickness(tile)) / 2;
+        var through: u16 = 0;
+        var at_node: u16 = 0;
+        for (0..tile.width) |x| {
+            through += @intFromBool(coverage(0b1100, false, x, 0, tile) == 255);
+            at_node += @intFromBool(coverage(0b1100, true, x, 0, tile) == 255);
+        }
+        try std.testing.expectEqual(thickness(tile), through);
+        try std.testing.expectEqual(through, at_node);
+        try std.testing.expectEqual(255, coverage(0b1000, false, middle, tile.height - 1, tile));
+        try std.testing.expectEqual(255, coverage(0b1011, false, 0, center, tile));
+        try std.testing.expectEqual(0, coverage(0b1011, false, middle, tile.height - 1, tile));
+        try std.testing.expectEqual(255, coverage(0b1001, false, middle, 0, tile));
+        try std.testing.expectEqual(255, coverage(0b1001, false, tile.width - 1, center, tile));
+        try std.testing.expectEqual(0, coverage(0b1001, false, 0, center, tile));
+        try std.testing.expectEqual(0, coverage(0b1001, false, middle, tile.height - 1, tile));
+    }
+}
+
+test "label ends fill the inner half and round only the outer corners" {
+    const tile: Size = .{ .width = 16, .height = 34 };
+    try std.testing.expectEqual(0, capCoverage(.left, 0, 17, tile));
+    try std.testing.expectEqual(255, capCoverage(.left, 15, 0, tile));
+    try std.testing.expectEqual(255, capCoverage(.left, 8, 17, tile));
+    try std.testing.expectEqual(0, capCoverage(.left, 8, 0, tile));
+    try std.testing.expectEqual(255, capCoverage(.right, 0, 33, tile));
+    try std.testing.expectEqual(0, capCoverage(.right, 7, 33, tile));
+    try std.testing.expectEqual(0, capCoverage(.right, 15, 17, tile));
 }
