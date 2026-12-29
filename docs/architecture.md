@@ -6,6 +6,7 @@
 |---|---|---|
 | `src/git.zig` | calls `git` and parses log, worktrees, status, branches and commit details | only `std` |
 | `src/graph.zig` | computes the lanes of the graph from commits and their parents | only `std` |
+| `src/graph_view.zig` | draws line segments inside the cells that contain commit markers | libvaxis, graph, theme |
 | `src/diff.zig` | splits a patch into files with a status and lines with old and new line number | only `std` |
 | `src/forge.zig` | asks the HTTP API of GitLab or GitHub for the pipeline and the merge or pull request of a branch | only `std` |
 | `src/review.zig` | reads and writes the comments a person leaves on diff lines | only `std` |
@@ -27,8 +28,10 @@ Every row is a commit. A lane is a column that waits for a certain commit.
 - The first parent always keeps the lane of the commit. This keeps a branch in its own column down to the point where it forked, as in GitKraken.
 - Further parents (merges) join a lane that already waits for them, or get the first free lane.
 - When several lanes wait for the same commit, it takes the left one and the others join in its row.
-- A lane takes two cells: the line and the gap for cross connections. The color belongs to the column.
-- Every row remembers in `below` which lanes continue under it. The narrow view uses this to draw the second row of a commit.
+- The layout uses two cells per lane. When the graph would be clipped, the view drops the gaps between lanes on both rows. Each lane keeps its color.
+- A node keeps its incoming and outgoing edges even though its text glyph is a dot. With Kitty graphics, `Links` sends one compressed image containing the transparent line segments for each color and direction combination. Each node uses the matching crop over its glyph. The image is reused across frames and replaced when the theme changes between dark and light.
+- Every row remembers in `below` which lanes continue under it. The narrow view uses this for the second row of a commit. Without graphics, including `NO_COLOR` and tmux placeholder mode, other views also leave a row for the connections when space allows. Search results have no edges.
+- Rounded labels use Powerline semicircles in Rex and Unicode semicircles elsewhere. Their outer background follows the selection. A local branch and its matching remote share one label when both fit.
 
 ## Rows that are not commits
 

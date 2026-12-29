@@ -51,6 +51,8 @@ gitte [PATH]
 
 Without `PATH`, `gitte` uses the repository of the current directory. At startup the row with the uncommitted changes is selected, with the affected files listed next to it.
 
+Follow the colored lines from a commit to its parents. Rounded labels mark branches and tags. A checkmark identifies the current branch. In Rex, lines extend into the commit markers. In text-only terminals, Gitte uses an extra row for the lines when space allows. Search results stay separate because the filter can hide commits between them.
+
 ### Viewing
 
 | Key | Action |

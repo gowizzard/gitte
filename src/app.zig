@@ -6,6 +6,7 @@ const vaxis = @import("vaxis");
 const gitte = @import("gitte");
 const git = gitte.git;
 const graph = gitte.graph;
+const Links = @import("graph_view.zig").Links;
 const forge = gitte.forge;
 const review = gitte.review;
 const Rex = @import("rex.zig").Rex;
@@ -35,6 +36,8 @@ const Event = union(enum) {
     mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
     color_report: Color.Report,
+    cap_kitty_graphics,
+    graphics_reply: vaxis.graphics.kitty.Status,
     control,
     refresh,
     remote,
@@ -294,6 +297,7 @@ pub const App = struct {
     preferred_len: usize = 0,
 
     theme: Theme = .{},
+    links: Links = .{},
     layout: Layout = .{},
     hits: [40]Hit = @splat(.{}),
     hit_count: usize = 0,
@@ -366,6 +370,7 @@ pub const App = struct {
         self.loop = &loop;
 
         try self.enterScreen();
+        defer self.links.clear(&vx, tty.writer());
         defer self.reportStatus(null);
 
         var watcher: ?std.Io.Future(void) = null;
@@ -411,7 +416,10 @@ pub const App = struct {
             while (try loop.tryEvent()) |event| try self.handle(event);
             if (self.quit) break;
 
-            if (self.diff_view == null) self.loadDetails();
+            if (self.diff_view == null) {
+                self.loadDetails();
+                self.links.prepare(self.gpa, &vx, tty.writer(), &self.theme);
+            }
             self.draw();
             try vx.render(tty.writer());
         }
@@ -1082,6 +1090,14 @@ pub const App = struct {
         switch (event) {
             .winsize => |size| try self.vx.resize(self.gpa, self.tty.writer(), size),
             .color_report => |report| if (report.kind == .bg) self.theme.setBackground(report.value),
+            .cap_kitty_graphics => {},
+            .graphics_reply => |reply| {
+                const image = self.links.image orelse return;
+                if (reply.image_id == image.id and reply.err != null) {
+                    self.links.clear(self.vx, self.tty.writer());
+                    self.links.disabled = true;
+                }
+            },
             .key_press => |key| try self.handleKey(key),
             .mouse => |mouse| try self.handleMouse(mouse),
             .control => try self.handleControl(),
@@ -1672,7 +1688,7 @@ pub const App = struct {
 
     fn pageStep(self: *const App) i32 {
         const rows = switch (self.focus) {
-            .graph => self.layout.list_height / self.layout.row_step,
+            .graph => (self.layout.list_height + self.layout.row_step - 1) / self.layout.row_step,
             .sidebar => self.layout.body_height,
             .files => self.layout.files_rows,
         };
@@ -2684,10 +2700,14 @@ pub const App = struct {
         }
     }
 
+    fn graphStep(self: *const App, height: u16) u16 {
+        return if (height >= 4 and self.links.image == null and self.filter().len == 0) 2 else 1;
+    }
+
     fn drawList(self: *App, win: Window) void {
         const refs_width: u16 = std.math.clamp(win.width / 4, 18, 30);
         const graph_cap: u16 = @max(4, win.width / 4);
-        const graph_width: u16 = @min(self.lanes.width + 1, graph_cap);
+        const graph_width: u16 = std.math.clamp(self.lanes.width + 1, 5, graph_cap);
         const age_width: u16 = if (win.width >= 72) 10 else 0;
         const author_width: u16 = if (win.width >= 96) 16 else 0;
         const graph_x = refs_width + 1;
@@ -2709,7 +2729,9 @@ pub const App = struct {
             return;
         }
 
-        const height: usize = win.height - 1;
+        const step = self.graphStep(win.height - 1);
+        self.layout.row_step = step;
+        const height: usize = (win.height - 2) / step + 1;
         if (self.selected < self.top) self.top = self.selected;
         if (self.selected >= self.top + height) self.top = self.selected + 1 - height;
         if (self.commits.len <= height) self.top = 0;
@@ -2718,7 +2740,7 @@ pub const App = struct {
         while (row < height) : (row += 1) {
             const index = self.top + row;
             if (index >= self.commits.len) break;
-            const y = row + 1;
+            const y = row * step + 1;
             const commit = self.commits[index];
             const lane_row = self.lanes.rows[index];
             const selected = index == self.selected;
@@ -2728,7 +2750,7 @@ pub const App = struct {
             const lane_color = self.theme.lane(lane_row.lane);
             const has_refs = commit.refs.len > 0;
             var col: u16 = 1;
-            if (has_refs) col = self.drawRefs(win, y, 1, refs_width, commit.refs, lane_color);
+            if (has_refs) col = self.drawRefs(win, y, 1, refs_width, commit.refs, lane_color, bg);
 
             if (has_refs) {
                 const link: Style = .{ .fg = self.theme.dimmed(lane_color), .bg = bg };
@@ -2739,6 +2761,7 @@ pub const App = struct {
             }
 
             self.drawLanes(win, graph_x, y, graph_width, lane_row, commit.kind, bg, has_refs);
+            if (step == 2) self.drawLanesBelow(win, graph_x, y + 1, graph_width, lane_row, .default);
 
             const subject_style: Style = .{
                 .fg = self.subjectColor(commit),
@@ -2768,9 +2791,10 @@ pub const App = struct {
             return;
         }
 
-        const tall = win.width < two_line_width and win.height >= 6;
-        const step: u16 = if (tall) 2 else 1;
+        const step: u16 = if (win.width < two_line_width and win.height >= 6) 2 else self.graphStep(win.height);
+        const tall = step == 2 and win.height >= 6;
         self.layout.row_step = step;
+        if (tall) self.layout.list_height -= win.height % step;
 
         const graph_cap: u16 = @max(4, win.width / @as(u16, if (tall) 4 else 3));
         const graph_width: u16 = @min(self.lanes.width + 1, graph_cap);
@@ -2780,7 +2804,7 @@ pub const App = struct {
         const text_width = win.width - text_x - 1;
         const refs_cap: u16 = @max(8, win.width / 3);
 
-        const height: usize = win.height / step;
+        const height: usize = if (tall) win.height / step else (win.height - 1) / step + 1;
         if (self.selected < self.top) self.top = self.selected;
         if (self.selected >= self.top + height) self.top = self.selected + 1 - height;
         if (self.commits.len <= height) self.top = 0;
@@ -2794,15 +2818,16 @@ pub const App = struct {
             const lane_row = self.lanes.rows[index];
             const selected = index == self.selected;
             const bg: Color = if (selected) self.theme.selection(true) else .default;
-            if (selected) win.child(.{ .y_off = row, .height = step }).fill(.{ .style = .{ .bg = bg } });
+            if (selected) win.child(.{ .y_off = row, .height = if (tall) 2 else 1 }).fill(.{ .style = .{ .bg = bg } });
 
             self.drawLanes(win, graph_x, row, graph_width, lane_row, commit.kind, bg, false);
             const subject_style: Style = .{ .fg = self.subjectColor(commit), .bg = bg, .bold = selected };
 
             if (!tall) {
+                if (step == 2) self.drawLanesBelow(win, graph_x, row + 1, graph_width, lane_row, .default);
                 var col = text_x;
                 if (commit.refs.len > 0 and col + refs_cap < win.width) {
-                    const end = self.drawRefs(win, row, col, col + refs_cap, commit.refs, self.theme.lane(lane_row.lane));
+                    const end = self.drawRefs(win, row, col, col + refs_cap, commit.refs, self.theme.lane(lane_row.lane), bg);
                     if (end > col) col = end + 1;
                 }
                 if (col + 1 >= win.width) continue;
@@ -2821,7 +2846,7 @@ pub const App = struct {
 
             var col = text_x;
             if (commit.refs.len > 0) {
-                const end = self.drawRefs(win, row + 1, col, text_x + text_width, commit.refs, self.theme.lane(lane_row.lane));
+                const end = self.drawRefs(win, row + 1, col, text_x + text_width, commit.refs, self.theme.lane(lane_row.lane), bg);
                 if (end > col) col = end + 1;
             }
             const note: []const u8 = switch (commit.kind) {
@@ -2838,9 +2863,14 @@ pub const App = struct {
         }
     }
 
+    fn laneStride(self: *const App, width: u16) u16 {
+        return if (self.lanes.width > width) 1 else 2;
+    }
+
     fn drawLanesBelow(self: *App, win: Window, x: u16, y: u16, width: u16, lane_row: graph.Row, bg: Color) void {
+        const stride = self.laneStride(width);
         for (lane_row.below, 0..) |open, lane| {
-            const offset: u16 = @intCast(lane * 2);
+            const offset: u16 = @intCast(lane * stride);
             if (!open or offset >= width) continue;
             win.writeCell(x + offset, y, .{
                 .char = .{ .grapheme = "│", .width = 1 },
@@ -3011,10 +3041,13 @@ pub const App = struct {
         link: bool,
     ) void {
         const lane_color = self.theme.lane(lane_row.lane);
-        const node_col: u16 = lane_row.lane * 2;
+        const stride = self.laneStride(width);
+        const node_col = lane_row.lane * stride;
+        const source_step: u16 = if (stride == 1) 2 else 1;
         var index: u16 = 0;
         while (index < width) : (index += 1) {
-            const cell: graph.Cell = if (index < lane_row.cells.len) lane_row.cells[index] else .{};
+            const source = index * source_step;
+            const cell: graph.Cell = if (source < lane_row.cells.len) lane_row.cells[source] else .{};
             if (cell.isEmpty()) {
                 if (link and index < node_col) win.writeCell(x + index, y, .{
                     .char = .{ .grapheme = "─", .width = 1 },
@@ -3031,8 +3064,9 @@ pub const App = struct {
                 .char = .{ .grapheme = glyph, .width = 1 },
                 .style = .{ .fg = .{ .rgb = self.theme.lane(cell.lane) }, .bg = bg, .bold = cell.node },
             });
+            if (cell.node) self.links.draw(win, x + index, y, cell);
         }
-        if (lane_row.cells.len > width and width > 0) win.writeCell(x + width - 1, y, .{
+        if (lane_row.cells.len > width * source_step and width > 0 and node_col != width - 1) win.writeCell(x + width - 1, y, .{
             .char = .{ .grapheme = "…", .width = 1 },
             .style = .{ .fg = self.theme.faint(), .bg = bg },
         });
@@ -3046,60 +3080,43 @@ pub const App = struct {
         limit: u16,
         refs: []const git.Ref,
         lane_color: [3]u8,
+        bg: Color,
     ) u16 {
         const arena = self.frame_arena.allocator();
-        var col: u16 = start;
+        const left = if (self.rex.available()) "\u{e0b6}" else "◖";
+        const right = if (self.rex.available()) "\u{e0b4}" else "◗";
+        const remote_style: Style = .{ .fg = .{ .rgb = lane_color }, .bg = self.theme.tint(lane_color) };
+        var col = start;
         for (refs) |ref| {
-            if (col >= limit) break;
-            switch (ref.kind) {
-                .local, .head => {
-                    const remote = pairedRemote(refs, ref.name);
-                    const room = (limit - col) -| @as(u16, if (ref.head) 4 else 2);
-                    const text = std.fmt.allocPrint(arena, " {s}{s} ", .{
-                        if (ref.head) "✓ " else "",
-                        fit(arena, win, ref.name, room),
-                    }) catch return col;
-                    col = put(win, col, y, limit - col, text, .{
-                        .fg = .{ .rgb = self.theme.bg },
-                        .bg = .{ .rgb = lane_color },
-                        .bold = true,
-                    });
-                    if (remote) |name| {
-                        const origin, _ = std.mem.cutScalar(u8, name, '/') orelse .{ name, "" };
-                        const tail = std.fmt.allocPrint(arena, " {s} ", .{origin}) catch return col;
-                        if (col + win.gwidth(tail) <= limit) col = put(win, col, y, limit - col, tail, .{
-                            .fg = .{ .rgb = lane_color },
-                            .bg = self.theme.tint(lane_color),
-                        });
+            if (ref.kind == .remote and hasLocal(refs, ref.name)) continue;
+            const prefix = if (ref.head) "✓ " else if (ref.kind == .tag) "◆ " else "";
+            const gap: u16 = @intFromBool(col > start);
+            const room = (limit -| col) -| (gap + win.gwidth(prefix) + 2);
+            if (room == 0) break;
+            const style: Style = switch (ref.kind) {
+                .local, .head => .{ .fg = .{ .rgb = self.theme.bg }, .bg = .{ .rgb = lane_color }, .bold = true },
+                .remote => remote_style,
+                .stash => .{ .fg = self.theme.muted(), .bg = self.theme.selection(false) },
+                .tag => .{ .fg = self.theme.warning(), .bg = self.theme.tint(self.theme.warning_rgb) },
+            };
+            const name = fit(arena, win, if (ref.kind == .stash) "stash" else ref.name, room);
+            col = put(win, col + gap, y, 1, left, .{ .fg = style.bg, .bg = bg });
+            col = put(win, col, y, limit - col, prefix, style);
+            col = put(win, col, y, room, name, style);
+            var end_color = style.bg;
+            if (ref.kind == .local) {
+                if (pairedRemote(refs, ref.name)) |remote| {
+                    const origin, _ = std.mem.cutScalar(u8, remote, '/') orelse unreachable;
+                    if (col + win.gwidth(origin) + 2 <= limit) {
+                        col = put(win, col, y, 1, right, .{ .fg = style.bg, .bg = remote_style.bg });
+                        col = put(win, col, y, limit - col - 1, origin, remote_style);
+                        end_color = remote_style.bg;
                     }
-                },
-                .remote => {
-                    if (hasLocal(refs, ref.name)) continue;
-                    const room = (limit - col) -| 2;
-                    const text = std.fmt.allocPrint(arena, " {s} ", .{fit(arena, win, ref.name, room)}) catch return col;
-                    col = put(win, col, y, limit - col, text, .{
-                        .fg = .{ .rgb = lane_color },
-                        .bg = self.theme.tint(lane_color),
-                    });
-                },
-                .stash => {
-                    col = put(win, col, y, limit - col, " stash ", .{
-                        .fg = self.theme.muted(),
-                        .bg = self.theme.selection(false),
-                    });
-                },
-                .tag => {
-                    const room = (limit - col) -| 4;
-                    const text = std.fmt.allocPrint(arena, " ◆ {s} ", .{fit(arena, win, ref.name, room)}) catch return col;
-                    col = put(win, col, y, limit - col, text, .{
-                        .fg = self.theme.warning(),
-                        .bg = self.theme.tint(self.theme.warning_rgb),
-                    });
-                },
+                }
             }
-            col += 1;
+            col = put(win, col, y, 1, right, .{ .fg = end_color, .bg = bg });
         }
-        return col -| 1;
+        return col;
     }
 
     fn drawDetails(self: *App, win: Window) void {
@@ -3276,7 +3293,7 @@ fn testApp(vx: *vaxis.Vaxis, width: u16, height: u16) !App {
         .worktrees = &.{.{ .path = "/shop", .branch = "main", .status = .{ .changes = 8, .ahead = 2 } }},
     };
     errdefer app.deinit();
-    vx.screen = try vaxis.Screen.init(app.data_arena.allocator(), .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
+    vx.screen = try vaxis.Screen.init(allocator, .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
     return app;
 }
 
@@ -3300,6 +3317,7 @@ test "only visible dialog buttons respond, including over the touch bar" {
     for ([_]u16{ 27, 45, 80, 120 }) |width| {
         var vx: vaxis.Vaxis = undefined;
         var app = try testApp(&vx, width, 20);
+        defer vx.screen.deinit(std.testing.allocator);
         defer app.deinit();
         app.input = .{ .kind = .discard };
         app.input.?.setSubject("src/checkout.ts");
@@ -3325,6 +3343,7 @@ test "only visible dialog buttons respond, including over the touch bar" {
 test "the search chip stays clear of status and empty results differ from empty history" {
     var vx: vaxis.Vaxis = undefined;
     var app = try testApp(&vx, 27, 20);
+    defer vx.screen.deinit(std.testing.allocator);
     defer app.deinit();
     app.draw();
     _ = try findText(vx.window(), 2, "No commits yet.");
@@ -3341,6 +3360,7 @@ test "files scroll to the last change at every width and return to the same grap
     for ([_]u16{ 27, 45, 60, 84, 109, 110, 120 }) |width| {
         var vx: vaxis.Vaxis = undefined;
         var app = try testApp(&vx, width, 20);
+        defer vx.screen.deinit(std.testing.allocator);
         defer app.deinit();
         app.commits = &.{.{ .hash = "", .kind = .changes, .parents = &.{}, .author = "", .age = "", .refs = &.{}, .subject = "changes" }};
         app.all_commits = app.commits;
@@ -3363,4 +3383,83 @@ test "files scroll to the last change at every width and return to the same grap
         app.draw();
         _ = try findText(vx.window(), if (width < 60) 18 else 19, "more");
     }
+}
+
+test "rounded refs keep both ends, row background and paired remote" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 27, 20);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    app.rex.block = "block:test";
+    const refs = [_]git.Ref{
+        .{ .kind = .local, .name = "main", .head = true },
+        .{ .kind = .remote, .name = "origin/main" },
+    };
+    const win = vx.window();
+    const bg = app.theme.selection(true);
+    const lane = app.theme.lane(1);
+    const end = app.drawRefs(win, 0, 0, 27, &refs, lane, bg);
+    _ = try findText(win, 0, "\u{e0b6}✓ main\u{e0b4}origin\u{e0b4}");
+    try std.testing.expectEqual(15, end);
+    try std.testing.expectEqualDeep(bg, win.readCell(0, 0).?.style.bg);
+    try std.testing.expectEqualDeep(bg, win.readCell(end - 1, 0).?.style.bg);
+    try std.testing.expectEqualDeep(app.theme.tint(lane), win.readCell(end - 1, 0).?.style.fg);
+    try std.testing.expectEqual(7, app.drawRefs(win, 1, 0, 7, &refs, lane, bg));
+    _ = try findText(win, 1, "\u{e0b6}✓ ma…\u{e0b4}");
+    try std.testing.expectEqual(0, app.drawRefs(win, 2, 0, 4, &refs, lane, bg));
+}
+
+test "text and graphic layouts connect adjacent commits and ignore filtered gaps" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 120, 20);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    app.commits = &.{
+        .{ .hash = "a", .parents = &.{"b"}, .refs = &.{}, .subject = "first", .age = "", .author = "" },
+        .{ .hash = "b", .parents = &.{}, .refs = &.{}, .subject = "second", .age = "", .author = "" },
+    };
+    app.lanes = try graph.layout(app.data_arena.allocator(), &.{
+        .{ .hash = "a", .parents = &.{"b"} },
+        .{ .hash = "b", .parents = &.{} },
+    });
+    app.draw();
+    const win = vx.window();
+    const x = try findText(win, 2, "●");
+    try std.testing.expectEqual(x, try findText(win, 3, "│"));
+    try std.testing.expectEqual(x, try findText(win, 4, "●"));
+    try app.handleMouse(.{ .col = @intCast(x), .row = 4, .button = .left, .mods = .{}, .type = .press });
+    try std.testing.expectEqual(1, app.selected);
+    app.links.image = .init(7, 192, 216);
+    app.draw();
+    try std.testing.expectEqual(x, try findText(win, 3, "●"));
+    const entries = vx.screen.images.entries.items;
+    try std.testing.expectEqual(2, entries.len);
+    try std.testing.expectEqual(2, entries[0].row);
+    try std.testing.expectEqual(3, entries[1].row);
+    try std.testing.expectEqual(x, entries[1].col);
+    app.all_commits = app.commits;
+    try app.setFilter("s");
+    app.draw();
+    try std.testing.expectEqual(2, app.commits.len);
+    try std.testing.expectEqual(0, vx.screen.images.entries.items.len);
+}
+
+test "five lanes fit a phone by skipping gaps on both rows" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 27, 20);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    app.lanes = try graph.layout(app.data_arena.allocator(), &.{
+        .{ .hash = "a", .parents = &.{"base"} },
+        .{ .hash = "b", .parents = &.{"base"} },
+        .{ .hash = "c", .parents = &.{"base"} },
+        .{ .hash = "d", .parents = &.{"base"} },
+        .{ .hash = "e", .parents = &.{"base"} },
+    });
+    const row = app.lanes.rows[4];
+    const win = vx.window();
+    app.drawLanes(win, 1, 0, 6, row, .commit, .default, false);
+    app.drawLanesBelow(win, 1, 1, 6, row, .default);
+    _ = try findText(win, 0, "││││●");
+    _ = try findText(win, 1, "│││││");
 }

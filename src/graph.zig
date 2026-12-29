@@ -14,13 +14,16 @@ pub const Cell = struct {
         return !(self.up or self.down or self.left or self.right or self.node);
     }
 
-    pub fn glyph(self: Cell) []const u8 {
-        if (self.node) return if (self.merge) "◉" else "●";
-        const bits: u4 = @as(u4, @intFromBool(self.up)) << 3 |
+    pub fn edges(self: Cell) u4 {
+        return @as(u4, @intFromBool(self.up)) << 3 |
             @as(u4, @intFromBool(self.down)) << 2 |
             @as(u4, @intFromBool(self.left)) << 1 |
             @as(u4, @intFromBool(self.right));
-        return switch (bits) {
+    }
+
+    pub fn glyph(self: Cell) []const u8 {
+        if (self.node) return if (self.merge) "◉" else "●";
+        return switch (self.edges()) {
             0b0000 => " ",
             0b1100, 0b1000, 0b0100 => "│",
             0b0011, 0b0010, 0b0001 => "─",
@@ -67,6 +70,13 @@ pub fn layout(arena: Allocator, nodes: []const Node) Allocator.Error!Graph {
         const before = lanes.items.len;
         var cells: std.ArrayList(Cell) = .empty;
         try ensureCells(arena, &cells, before * 2);
+        cells.items[own * 2] = .{
+            .node = true,
+            .merge = node.parents.len > 1,
+            .lane = @intCast(own),
+            .up = lanes.items[own] != null,
+            .down = node.parents.len > 0,
+        };
 
         for (lanes.items, 0..) |waiting, index| {
             const target = waiting orelse continue;
@@ -97,12 +107,6 @@ pub fn layout(arena: Allocator, nodes: []const Node) Allocator.Error!Graph {
             try ensureCells(arena, &cells, (free + 1) * 2);
             connect(cells.items, own, free, .down);
         }
-
-        cells.items[own * 2] = .{
-            .node = true,
-            .merge = node.parents.len > 1,
-            .lane = @intCast(own),
-        };
 
         while (lanes.items.len > 0 and lanes.items[lanes.items.len - 1] == null) _ = lanes.pop();
         var used = cells.items.len;
@@ -139,6 +143,8 @@ fn ensureCells(arena: Allocator, cells: *std.ArrayList(Cell), len: usize) Alloca
 const Direction = enum { up, down };
 
 fn connect(cells: []Cell, own: usize, other: usize, direction: Direction) void {
+    const start = &cells[own * 2];
+    if (other > own) start.right = true else start.left = true;
     const end = &cells[other * 2];
     switch (direction) {
         .up => end.up = true,
@@ -158,6 +164,26 @@ fn connect(cells: []Cell, own: usize, other: usize, direction: Direction) void {
 }
 
 const testing = std.testing;
+
+test "node edges follow parents through adjacent commits, merges and independent tips" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const history = try layout(arena.allocator(), &.{
+        .{ .hash = "tip", .parents = &.{"merge"} },
+        .{ .hash = "merge", .parents = &.{ "main", "topic" } },
+        .{ .hash = "topic", .parents = &.{"base"} },
+        .{ .hash = "main", .parents = &.{"base"} },
+        .{ .hash = "base", .parents = &.{} },
+        .{ .hash = "unrelated", .parents = &.{} },
+    });
+    const rows = history.rows;
+    try testing.expectEqual(0b0100, rows[0].cells[0].edges());
+    try testing.expectEqual(0b1101, rows[1].cells[0].edges());
+    try testing.expectEqual(0b1100, rows[2].cells[2].edges());
+    try testing.expectEqual(0b1100, rows[3].cells[0].edges());
+    try testing.expectEqual(0b1001, rows[4].cells[0].edges());
+    try testing.expectEqual(0, rows[5].cells[0].edges());
+}
 
 fn render(arena: Allocator, graph: Graph) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;

@@ -15,6 +15,8 @@ const lane_palette = [_][3]u8{
 };
 
 pub const Theme = struct {
+    pub const lane_count: u16 = lane_palette.len;
+
     bg: [3]u8 = .{ 0x1c, 0x1e, 0x26 },
     dark: bool = true,
 
