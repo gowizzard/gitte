@@ -66,7 +66,7 @@ pub const Links = struct {
     pub fn draw(self: Links, win: vaxis.Window, col: u16, row: u16, cell: graph.Cell) void {
         if (cell.edges() == 0) return;
         const column = @as(u16, cell.edges()) + (if (cell.node) @as(u16, 0) else 16);
-        self.place(win, col, row, column, cell.lane % lanes);
+        self.place(win, col, row, column, cell.lane % lanes, 0);
     }
 
     pub fn hasCap(self: Links, color: [3]u8) bool {
@@ -75,12 +75,12 @@ pub const Links = struct {
 
     pub fn cap(self: Links, win: vaxis.Window, col: u16, row: u16, color: [3]u8, side: Side) void {
         const tile_row = self.rowOf(color) orelse return;
-        self.place(win, col, row, if (side == .left) line_columns else line_columns + 1, tile_row);
+        self.place(win, col, row, if (side == .left) line_columns else line_columns + 1, tile_row, 0);
     }
 
     pub fn trim(self: Links, win: vaxis.Window, col: u16, row: u16, width: u16, background: [3]u8) void {
         const tile_row = self.rowOf(background) orelse return;
-        for (0..width) |offset| self.place(win, col + @as(u16, @intCast(offset)), row, line_columns + 2, tile_row);
+        for (0..width) |offset| self.place(win, col + @as(u16, @intCast(offset)), row, line_columns + 2, tile_row, -1);
     }
 
     fn rowOf(self: Links, color: [3]u8) ?u16 {
@@ -90,10 +90,11 @@ pub const Links = struct {
         return null;
     }
 
-    fn place(self: Links, win: vaxis.Window, col: u16, row: u16, column: u16, tile_row: u16) void {
+    fn place(self: Links, win: vaxis.Window, col: u16, row: u16, column: u16, tile_row: u16, z_index: i32) void {
         const image = self.image orelse return;
         image.draw(win.child(.{ .x_off = col, .y_off = row, .width = 1, .height = 1 }), .{
             .scale = .fill,
+            .z_index = z_index,
             .clip_region = .{
                 .x = column * self.tile.width,
                 .y = tile_row * self.tile.height,
@@ -191,7 +192,7 @@ fn corner(up: bool, east: bool, x: usize, y: usize, tile: Size) u8 {
 
 fn capCoverage(side: Side, x: usize, y: usize, tile: Size) u8 {
     const width: f32 = @floatFromInt(tile.width);
-    const inset: f32 = @floatFromInt(@max(1, (tile.height + 8) / 16));
+    const inset: f32 = @floatFromInt(@max(1, (tile.height + 4) / 8));
     const height = @as(f32, @floatFromInt(tile.height)) - 2 * inset;
     const body: f32 = @floatFromInt((tile.width + 1) / 2);
     const radius = @min(body, @max(2, height / 5));
@@ -257,10 +258,10 @@ test "labels leave a gap above and below and round only the outer corners" {
     try std.testing.expectEqual(0, capCoverage(.left, 0, 17, tile));
     try std.testing.expectEqual(0, capCoverage(.left, 15, 0, tile));
     try std.testing.expectEqual(0, capCoverage(.left, 15, 33, tile));
-    try std.testing.expectEqual(255, capCoverage(.left, 15, 2, tile));
+    try std.testing.expectEqual(255, capCoverage(.left, 15, 5, tile));
     try std.testing.expectEqual(255, capCoverage(.left, 8, 17, tile));
     try std.testing.expectEqual(0, capCoverage(.left, 8, 0, tile));
-    try std.testing.expectEqual(255, capCoverage(.right, 0, 30, tile));
-    try std.testing.expectEqual(0, capCoverage(.right, 7, 30, tile));
+    try std.testing.expectEqual(255, capCoverage(.right, 0, 28, tile));
+    try std.testing.expectEqual(0, capCoverage(.right, 7, 28, tile));
     try std.testing.expectEqual(0, capCoverage(.right, 15, 17, tile));
 }
