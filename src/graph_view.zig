@@ -16,7 +16,7 @@ const font = @embedFile("label_font.bin");
 const font_size: Size = .{ .width = 24, .height = 48 };
 const font_first = 33;
 const font_count = 94;
-const inks = lanes + 3;
+const inks = lanes * 2 + 2;
 
 pub const Links = struct {
     image: ?vaxis.Image = null,
@@ -42,9 +42,12 @@ pub const Links = struct {
         for (0..height) |y| {
             const row = y / tile.height;
             if (row >= rows) {
+                const body = colors[row - rows];
                 const color = ink[row - rows];
+                const alpha = capCoverage(.left, tile.width - 1, y % tile.height, tile);
                 for (0..width) |x| {
-                    pixels[y * width + x] = .{ color[0], color[1], color[2], glyphCoverage(x / tile.width, x % tile.width, y % tile.height, tile) };
+                    const share = glyphCoverage(x / tile.width, x % tile.width, y % tile.height, tile);
+                    pixels[y * width + x] = .{ mix(body[0], color[0], share), mix(body[1], color[1], share), mix(body[2], color[2], share), alpha };
                 }
                 continue;
             }
@@ -77,6 +80,11 @@ pub const Links = struct {
         };
     }
 
+    pub fn prepareColors(self: *Links, theme: *const Theme) void {
+        self.colors = palette(theme);
+        self.ink = inkPalette(theme);
+    }
+
     pub fn clear(self: *Links, vx: *vaxis.Vaxis, writer: *std.Io.Writer) void {
         if (self.image) |image| vx.freeImage(writer, image.id);
         self.image = null;
@@ -102,19 +110,19 @@ pub const Links = struct {
         for (0..width) |offset| self.place(win, col + @as(u16, @intCast(offset)), row, line_columns + 2, tile_row, -1);
     }
 
-    pub fn hasText(self: Links, color: [3]u8) bool {
-        return self.image != null and self.inkOf(color) != null;
+    pub fn hasText(self: Links, body: [3]u8, color: [3]u8) bool {
+        return self.image != null and self.inkOf(body, color) != null;
     }
 
-    pub fn text(self: Links, win: vaxis.Window, col: u16, row: u16, char: u8, color: [3]u8) void {
-        const ink_row = self.inkOf(color) orelse return;
+    pub fn text(self: Links, win: vaxis.Window, col: u16, row: u16, char: u8, body: [3]u8, color: [3]u8) void {
+        const ink_row = self.inkOf(body, color) orelse return;
         if (char < font_first or char >= font_first + font_count) return;
         self.place(win, col, row, char - font_first, rows + ink_row, 0);
     }
 
-    fn inkOf(self: Links, color: [3]u8) ?u16 {
+    fn inkOf(self: Links, body: [3]u8, color: [3]u8) ?u16 {
         for (self.ink, 0..) |known, index| {
-            if (std.mem.eql(u8, &known, &color)) return @intCast(index);
+            if (std.mem.eql(u8, &known, &color) and std.mem.eql(u8, &self.colors[index], &body)) return @intCast(index);
         }
         return null;
     }
@@ -164,11 +172,17 @@ fn palette(theme: *const Theme) [rows][3]u8 {
 
 fn inkPalette(theme: *const Theme) [inks][3]u8 {
     var colors: [inks][3]u8 = undefined;
-    for (0..lanes) |index| colors[index] = theme.lane(@intCast(index));
-    colors[lanes] = theme.bg;
-    colors[lanes + 1] = rgb(theme.muted(), theme.bg);
-    colors[lanes + 2] = rgb(theme.warning(), theme.bg);
+    for (0..lanes) |index| {
+        colors[index] = theme.bg;
+        colors[lanes + index] = theme.lane(@intCast(index));
+    }
+    colors[lanes * 2] = rgb(theme.muted(), theme.bg);
+    colors[lanes * 2 + 1] = rgb(theme.warning(), theme.bg);
     return colors;
+}
+
+fn mix(from: u8, to: u8, share: u8) u8 {
+    return @intCast((@as(u32, from) * (255 - share) + @as(u32, to) * share) / 255);
 }
 
 fn glyphCoverage(glyph: usize, x: usize, y: usize, tile: Size) u8 {

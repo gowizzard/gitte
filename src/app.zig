@@ -3110,37 +3110,51 @@ pub const App = struct {
             col = self.drawCap(win, col + gap, y, style.bg, bg, .left);
             const body = col;
             col = put(win, col, y, limit - col, prefix, style);
-            col = self.drawLabelText(win, col, y, room, name, style);
+            self.trimLabel(win, body, col, y, bg);
+            col = self.drawLabelText(win, col, y, room, name, style, bg);
             var end_color = style.bg;
             if (ref.kind == .local) {
                 if (pairedRemote(refs, ref.name)) |remote| {
                     const origin, _ = std.mem.cutScalar(u8, remote, '/') orelse unreachable;
                     if (col + win.gwidth(origin) + 2 <= limit) {
                         col = put(win, col, y, 1, " ", remote_style);
-                        col = self.drawLabelText(win, col, y, limit - col - 1, origin, remote_style);
+                        self.trimLabel(win, col - 1, col, y, bg);
+                        col = self.drawLabelText(win, col, y, limit - col - 1, origin, remote_style, bg);
                         end_color = remote_style.bg;
                     }
                 }
             }
-            if (bg != .default or self.theme.reported) self.links.trim(win, body, y, col - body, graph_view.rgb(bg, self.theme.bg));
             col = self.drawCap(win, col, y, end_color, bg, .right);
         }
         return col;
     }
 
-    fn drawLabelText(self: *App, win: Window, col: u16, y: u16, room: u16, name: []const u8, style: Style) u16 {
+    fn drawLabelText(self: *App, win: Window, col: u16, y: u16, room: u16, name: []const u8, style: Style, bg: Color) u16 {
+        const fill = graph_view.rgb(style.bg, self.theme.bg);
         const ink = graph_view.rgb(style.fg, self.theme.bg);
         const plain = std.mem.cutSuffix(u8, name, "…") orelse name;
-        var drawn = self.links.hasText(ink) and plain.len <= room;
+        var drawn = self.links.hasText(fill, ink) and plain.len <= room;
         for (plain) |char| drawn = drawn and char > ' ' and char < 127;
-        if (!drawn) return put(win, col, y, room, name, style);
+        if (!drawn) {
+            const end = put(win, col, y, room, name, style);
+            self.trimLabel(win, col, end, y, bg);
+            return end;
+        }
         for (plain, 0..) |char, index| {
             const x = col + @as(u16, @intCast(index));
-            win.writeCell(x, y, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
-            self.links.text(win, x, y, char, ink);
+            win.writeCell(x, y, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .bg = bg } });
+            self.links.text(win, x, y, char, fill, ink);
         }
-        const end = col + @as(u16, @intCast(plain.len));
-        return if (plain.len < name.len) put(win, end, y, room - @as(u16, @intCast(plain.len)), "…", style) else end;
+        const text_end = col + @as(u16, @intCast(plain.len));
+        if (plain.len == name.len) return text_end;
+        const end = put(win, text_end, y, room - @as(u16, @intCast(plain.len)), "…", style);
+        self.trimLabel(win, text_end, end, y, bg);
+        return end;
+    }
+
+    fn trimLabel(self: *App, win: Window, from: u16, to: u16, y: u16, bg: Color) void {
+        if (bg == .default and !self.theme.reported) return;
+        self.links.trim(win, from, y, to - from, graph_view.rgb(bg, self.theme.bg));
     }
 
     fn drawCap(self: *App, win: Window, col: u16, y: u16, fill: Color, bg: Color, side: graph_view.Side) u16 {
@@ -3437,6 +3451,36 @@ test "rounded refs keep both ends, row background and paired remote" {
     try std.testing.expectEqual(7, app.drawRefs(win, 1, 0, 7, &refs, lane, bg));
     _ = try findText(win, 1, "▐✓ ma…▌");
     try std.testing.expectEqual(0, app.drawRefs(win, 2, 0, 4, &refs, lane, bg));
+}
+
+test "every letter of a drawn label keeps its own picture" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 27, 20);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    const refs = [_]git.Ref{
+        .{ .kind = .local, .name = "main", .head = true },
+        .{ .kind = .remote, .name = "origin/main" },
+    };
+    const win = vx.window();
+    var theme = app.theme;
+    theme.reported = true;
+    app.theme = theme;
+    app.links.image = .init(7, 1128, 912);
+    app.links.prepareColors(&app.theme);
+    const lane = app.theme.lane(1);
+    const end = app.drawRefs(win, 0, 0, 27, &refs, lane, .default);
+    try std.testing.expectEqual(15, end);
+    var layers: [15]?i32 = @splat(null);
+    for (vx.screen.images.entries.items) |entry| {
+        const x: usize = @intCast(entry.col);
+        try std.testing.expectEqual(null, layers[x]);
+        layers[x] = entry.z_index;
+    }
+    for (layers, 0..) |layer, x| {
+        const strip = x == 1 or x == 2 or x == 7;
+        try std.testing.expectEqual(@as(?i32, if (strip) -1 else 0), layer);
+    }
 }
 
 test "text and graphic layouts connect adjacent commits and ignore filtered gaps" {
