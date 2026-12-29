@@ -12,29 +12,48 @@ const columns = line_columns + 3;
 const lanes = Theme.lane_count;
 const rows = lanes * 2 + 4;
 const samples = 4;
+const font = @embedFile("label_font.bin");
+const font_size: Size = .{ .width = 24, .height = 48 };
+const font_first = 33;
+const font_count = 94;
+const inks = lanes + 3;
 
 pub const Links = struct {
     image: ?vaxis.Image = null,
     tile: Size = fallback,
     colors: [rows][3]u8 = @splat(.{ 0, 0, 0 }),
+    ink: [inks][3]u8 = @splat(.{ 0, 0, 0 }),
     disabled: bool = false,
 
     pub fn prepare(self: *Links, alloc: std.mem.Allocator, vx: *vaxis.Vaxis, writer: *std.Io.Writer, theme: *const Theme) void {
         if (self.disabled or !vx.caps.kitty_graphics or vx.caps.no_color or vx.screen.image_placeholders) return;
         const tile = cellSize(vx.screen.width_pix, vx.screen.height_pix, vx.screen.width, vx.screen.height);
         const colors = palette(theme);
-        if (self.image != null and std.meta.eql(tile, self.tile) and std.meta.eql(colors, self.colors)) return;
+        const ink = inkPalette(theme);
+        if (self.image != null and std.meta.eql(tile, self.tile) and std.meta.eql(colors, self.colors) and std.meta.eql(ink, self.ink)) return;
         self.clear(vx, writer);
         self.tile = tile;
         self.colors = colors;
-        const width = @as(usize, columns) * tile.width;
-        const height = @as(usize, rows) * tile.height;
+        self.ink = ink;
+        const width = @as(usize, font_count) * tile.width;
+        const height = @as(usize, rows + inks) * tile.height;
         const pixels = alloc.alloc([4]u8, width * height) catch return;
         defer alloc.free(pixels);
         for (0..height) |y| {
             const row = y / tile.height;
+            if (row >= rows) {
+                const color = ink[row - rows];
+                for (0..width) |x| {
+                    pixels[y * width + x] = .{ color[0], color[1], color[2], glyphCoverage(x / tile.width, x % tile.width, y % tile.height, tile) };
+                }
+                continue;
+            }
             const color = colors[row];
             for (0..width) |x| {
+                if (x >= @as(usize, columns) * tile.width) {
+                    pixels[y * width + x] = .{ 0, 0, 0, 0 };
+                    continue;
+                }
                 const column: u16 = @intCast(x / tile.width);
                 const alpha = if (column == line_columns + 2)
                     255 - capCoverage(.left, tile.width - 1, y % tile.height, tile)
@@ -83,6 +102,23 @@ pub const Links = struct {
         for (0..width) |offset| self.place(win, col + @as(u16, @intCast(offset)), row, line_columns + 2, tile_row, -1);
     }
 
+    pub fn hasText(self: Links, color: [3]u8) bool {
+        return self.image != null and self.inkOf(color) != null;
+    }
+
+    pub fn text(self: Links, win: vaxis.Window, col: u16, row: u16, char: u8, color: [3]u8) void {
+        const ink_row = self.inkOf(color) orelse return;
+        if (char < font_first or char >= font_first + font_count) return;
+        self.place(win, col, row, char - font_first, rows + ink_row, 0);
+    }
+
+    fn inkOf(self: Links, color: [3]u8) ?u16 {
+        for (self.ink, 0..) |known, index| {
+            if (std.mem.eql(u8, &known, &color)) return @intCast(index);
+        }
+        return null;
+    }
+
     fn rowOf(self: Links, color: [3]u8) ?u16 {
         for (self.colors, 0..) |known, index| {
             if (std.mem.eql(u8, &known, &color)) return @intCast(index);
@@ -124,6 +160,28 @@ fn palette(theme: *const Theme) [rows][3]u8 {
     colors[lanes * 2 + 2] = theme.bg;
     colors[lanes * 2 + 3] = rgb(theme.selection(true), theme.bg);
     return colors;
+}
+
+fn inkPalette(theme: *const Theme) [inks][3]u8 {
+    var colors: [inks][3]u8 = undefined;
+    for (0..lanes) |index| colors[index] = theme.lane(@intCast(index));
+    colors[lanes] = theme.bg;
+    colors[lanes + 1] = rgb(theme.muted(), theme.bg);
+    colors[lanes + 2] = rgb(theme.warning(), theme.bg);
+    return colors;
+}
+
+fn glyphCoverage(glyph: usize, x: usize, y: usize, tile: Size) u8 {
+    const from_x = x * font_size.width / tile.width;
+    const to_x = @max(from_x + 1, (x + 1) * font_size.width / tile.width);
+    const from_y = y * font_size.height / tile.height;
+    const to_y = @max(from_y + 1, (y + 1) * font_size.height / tile.height);
+    const base = glyph * font_size.width * font_size.height;
+    var sum: usize = 0;
+    for (from_y..to_y) |source_y| {
+        for (from_x..to_x) |source_x| sum += font[base + source_y * font_size.width + source_x];
+    }
+    return @intCast(sum / ((to_y - from_y) * (to_x - from_x)));
 }
 
 pub fn rgb(color: vaxis.Cell.Color, default: [3]u8) [3]u8 {
@@ -193,7 +251,7 @@ fn corner(up: bool, east: bool, x: usize, y: usize, tile: Size) u8 {
 fn capCoverage(side: Side, x: usize, y: usize, tile: Size) u8 {
     const width: f32 = @floatFromInt(tile.width);
     const inset: f32 = @floatFromInt(@max(1, (tile.height + 6) / 12));
-    const height = @as(f32, @floatFromInt(tile.height)) - inset;
+    const height = @as(f32, @floatFromInt(tile.height)) - 2 * inset;
     const body: f32 = @floatFromInt((tile.width + 1) / 2);
     const radius = @min(body, @max(2, height / 5));
     var hits: u32 = 0;
@@ -257,11 +315,24 @@ test "labels leave a gap above and below and round only the outer corners" {
     const tile: Size = .{ .width = 16, .height = 34 };
     try std.testing.expectEqual(0, capCoverage(.left, 0, 17, tile));
     try std.testing.expectEqual(0, capCoverage(.left, 15, 0, tile));
-    try std.testing.expectEqual(255, capCoverage(.left, 15, 33, tile));
+    try std.testing.expectEqual(0, capCoverage(.left, 15, 33, tile));
     try std.testing.expectEqual(255, capCoverage(.left, 15, 5, tile));
     try std.testing.expectEqual(255, capCoverage(.left, 8, 17, tile));
     try std.testing.expectEqual(0, capCoverage(.left, 8, 0, tile));
     try std.testing.expectEqual(255, capCoverage(.right, 0, 28, tile));
-    try std.testing.expectEqual(0, capCoverage(.right, 7, 33, tile));
+    try std.testing.expectEqual(0, capCoverage(.right, 7, 30, tile));
     try std.testing.expectEqual(0, capCoverage(.right, 15, 17, tile));
+}
+
+test "label letters keep clear of the top and bottom of a cell at every size" {
+    for ([_]Size{ fallback, .{ .width = 17, .height = 35 }, .{ .width = 8, .height = 16 } }) |tile| {
+        var ink: usize = 0;
+        for (0..tile.width) |x| {
+            try std.testing.expectEqual(0, glyphCoverage('p' - font_first, x, 0, tile));
+            try std.testing.expectEqual(0, glyphCoverage('f' - font_first, x, tile.height - 1, tile));
+            try std.testing.expectEqual(0, glyphCoverage('p' - font_first, x, tile.height - tile.height / 8, tile));
+            ink += glyphCoverage('p' - font_first, x, tile.height / 2, tile);
+        }
+        try std.testing.expect(ink > 0);
+    }
 }

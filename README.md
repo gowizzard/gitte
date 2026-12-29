@@ -255,4 +255,4 @@ If something does not work or you have a question, open an [issue](https://githu
 
 ## License
 
-Gitte is released under the [MIT license](LICENSE).
+Gitte is released under the [MIT license](LICENSE). The letters it draws inside branch labels are rendered from JetBrains Mono, which is licensed under the [SIL Open Font License](licenses/JetBrainsMono-OFL.txt).

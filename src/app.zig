@@ -3110,14 +3110,14 @@ pub const App = struct {
             col = self.drawCap(win, col + gap, y, style.bg, bg, .left);
             const body = col;
             col = put(win, col, y, limit - col, prefix, style);
-            col = put(win, col, y, room, name, style);
+            col = self.drawLabelText(win, col, y, room, name, style);
             var end_color = style.bg;
             if (ref.kind == .local) {
                 if (pairedRemote(refs, ref.name)) |remote| {
                     const origin, _ = std.mem.cutScalar(u8, remote, '/') orelse unreachable;
                     if (col + win.gwidth(origin) + 2 <= limit) {
                         col = put(win, col, y, 1, " ", remote_style);
-                        col = put(win, col, y, limit - col - 1, origin, remote_style);
+                        col = self.drawLabelText(win, col, y, limit - col - 1, origin, remote_style);
                         end_color = remote_style.bg;
                     }
                 }
@@ -3126,6 +3126,21 @@ pub const App = struct {
             col = self.drawCap(win, col, y, end_color, bg, .right);
         }
         return col;
+    }
+
+    fn drawLabelText(self: *App, win: Window, col: u16, y: u16, room: u16, name: []const u8, style: Style) u16 {
+        const ink = graph_view.rgb(style.fg, self.theme.bg);
+        const plain = std.mem.cutSuffix(u8, name, "…") orelse name;
+        var drawn = self.links.hasText(ink) and plain.len <= room;
+        for (plain) |char| drawn = drawn and char > ' ' and char < 127;
+        if (!drawn) return put(win, col, y, room, name, style);
+        for (plain, 0..) |char, index| {
+            const x = col + @as(u16, @intCast(index));
+            win.writeCell(x, y, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
+            self.links.text(win, x, y, char, ink);
+        }
+        const end = col + @as(u16, @intCast(plain.len));
+        return if (plain.len < name.len) put(win, end, y, room - @as(u16, @intCast(plain.len)), "…", style) else end;
     }
 
     fn drawCap(self: *App, win: Window, col: u16, y: u16, fill: Color, bg: Color, side: graph_view.Side) u16 {
