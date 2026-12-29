@@ -192,8 +192,9 @@ fn corner(up: bool, east: bool, x: usize, y: usize, tile: Size) u8 {
 
 fn capCoverage(side: Side, x: usize, y: usize, tile: Size) u8 {
     const width: f32 = @floatFromInt(tile.width);
-    const inset: f32 = @floatFromInt(@max(1, (tile.height + 6) / 12));
-    const height = @as(f32, @floatFromInt(tile.height)) - 2 * inset;
+    const inset: f32 = @floatFromInt(@max(1, (tile.height + 4) / 8));
+    const below: f32 = @floatFromInt(@max(1, (tile.height + 12) / 24));
+    const height = @as(f32, @floatFromInt(tile.height)) - inset - below;
     const body: f32 = @floatFromInt((tile.width + 1) / 2);
     const radius = @min(body, @max(2, height / 5));
     var hits: u32 = 0;
@@ -262,6 +263,6 @@ test "labels leave a gap above and below and round only the outer corners" {
     try std.testing.expectEqual(255, capCoverage(.left, 8, 17, tile));
     try std.testing.expectEqual(0, capCoverage(.left, 8, 0, tile));
     try std.testing.expectEqual(255, capCoverage(.right, 0, 28, tile));
-    try std.testing.expectEqual(0, capCoverage(.right, 7, 30, tile));
+    try std.testing.expectEqual(0, capCoverage(.right, 7, 32, tile));
     try std.testing.expectEqual(0, capCoverage(.right, 15, 17, tile));
 }
