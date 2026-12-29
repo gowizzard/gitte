@@ -3150,7 +3150,8 @@ pub const App = struct {
             if (ref.kind == .local) {
                 if (pairedRemote(refs, ref.name)) |remote| {
                     const origin, _ = std.mem.cutScalar(u8, remote, '/') orelse unreachable;
-                    if (col + win.gwidth(origin) + 2 <= limit) {
+                    if (col + win.gwidth(origin) + 3 <= limit) {
+                        col = put(win, col, y, 1, " ", style);
                         col = put(win, col, y, 1, " ", remote_style);
                         col = put(win, col, y, limit - col - 1, origin, remote_style);
                         end_color = remote_style.bg;
@@ -3449,8 +3450,8 @@ test "rounded refs keep both ends, row background and paired remote" {
     const bg = app.theme.selection(true);
     const lane = app.theme.lane(1);
     const end = app.drawRefs(win, 0, 0, 27, &refs, lane, bg);
-    _ = try findText(win, 0, "▐✓ main origin▌");
-    try std.testing.expectEqual(15, end);
+    _ = try findText(win, 0, "▐✓ main  origin▌");
+    try std.testing.expectEqual(16, end);
     try std.testing.expectEqualDeep(bg, win.readCell(0, 0).?.style.bg);
     try std.testing.expectEqualDeep(bg, win.readCell(end - 1, 0).?.style.bg);
     try std.testing.expectEqualDeep(app.theme.tint(lane), win.readCell(end - 1, 0).?.style.fg);
