@@ -297,6 +297,10 @@ pub const App = struct {
     preferred_len: usize = 0,
 
     theme: Theme = .{},
+    first_load: bool = false,
+    late_statuses: bool = false,
+    loaded_changes: ?git.Details = null,
+    loaded_head: ?git.Details = null,
     links: Links = .{},
     layout: Layout = .{},
     hits: [40]Hit = @splat(.{}),
@@ -369,11 +373,12 @@ pub const App = struct {
         self.tty = &tty;
         self.loop = &loop;
 
+        try self.enterScreen();
         if (self.start == .browse) {
+            self.first_load = true;
             try self.reload();
             self.loadDetails();
         }
-        try self.enterScreen();
         defer self.links.clear(&vx, tty.writer());
         defer self.reportStatus(null);
 
@@ -428,6 +433,12 @@ pub const App = struct {
             }
             self.draw();
             try vx.render(tty.writer());
+            if (self.late_statuses) {
+                self.late_statuses = false;
+                self.worktrees = self.repo.otherStatuses(self.data_arena.allocator(), self.worktrees) catch self.worktrees;
+                self.draw();
+                try vx.render(tty.writer());
+            }
         }
         self.rex.close(self.frame_arena.allocator());
     }
@@ -504,6 +515,7 @@ pub const App = struct {
         var repo = self.repo;
         repo.config = null;
         repo.remote_heads = null;
+        repo.git_dir = null;
         return repo;
     }
 
@@ -630,16 +642,24 @@ pub const App = struct {
         self.merge = .{};
         self.repo.config = null;
         self.repo.remote_heads = null;
+        self.repo.git_dir = null;
+        self.loaded_changes = null;
+        self.loaded_head = null;
         _ = self.data_arena.reset(.retain_capacity);
         const arena = self.data_arena.allocator();
 
-        const loaded = try self.repo.snapshot(arena, log_limit);
+        const loaded = try self.repo.snapshot(arena, log_limit, if (self.first_load) .first_frame else .everything);
+        self.first_load = false;
+        self.loaded_changes = loaded.changes;
+        self.loaded_head = loaded.head;
+        self.late_statuses = loaded.late;
         self.merge = loaded.merge;
         self.worktrees = loaded.worktrees;
         self.branches = loaded.branches;
         self.remotes = loaded.remotes;
         self.repo.config = loaded.config;
         self.repo.remote_heads = loaded.remote_heads;
+        self.repo.git_dir = loaded.git_dir;
 
         const history = try git.withStashes(arena, loaded.commits, loaded.stashes);
         self.commits = try self.withChanges(arena, history);
@@ -755,9 +775,14 @@ pub const App = struct {
         const arena = self.details_arena.allocator();
         const commit = self.commits[self.selected];
         self.details = switch (commit.kind) {
-            .changes => self.repo.changes(arena) catch null,
-            else => self.repo.details(arena, commit.hash) catch null,
+            .changes => self.loaded_changes orelse (self.repo.changes(arena) catch null),
+            else => self.headDetails(commit.hash) orelse (self.repo.details(arena, commit.hash) catch null),
         };
+    }
+
+    fn headDetails(self: *const App, hash: []const u8) ?git.Details {
+        const current = self.currentWorktree() orelse return null;
+        return if (std.mem.eql(u8, current.head, hash)) self.loaded_head else null;
     }
 
     fn setMessage(self: *App, comptime fmt: []const u8, args: anytype) void {
@@ -1059,7 +1084,7 @@ pub const App = struct {
 
     fn dropStaleSkips(self: *App, arena: Allocator) !void {
         if (self.skipped.items.len == 0) return;
-        const changes = try self.repo.changes(arena);
+        const changes = self.loaded_changes orelse try self.repo.changes(arena);
         var slot: usize = 0;
         while (slot < self.skipped.items.len) {
             const present = for (changes.files) |file| {

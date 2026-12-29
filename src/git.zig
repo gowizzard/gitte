@@ -103,6 +103,7 @@ pub const Repo = struct {
     env: ?*const std.process.Environ.Map = null,
     config: ?[]const u8 = null,
     remote_heads: ?[]const u8 = null,
+    git_dir: ?[]const u8 = null,
 
     pub fn commitAll(self: Repo, arena: Allocator, message: []const u8) Error!Outcome {
         const staged = try self.act(arena, &.{ "git", "add", "-A" });
@@ -433,6 +434,7 @@ pub const Repo = struct {
     }
 
     pub fn gitDir(self: Repo, arena: Allocator) Error![]const u8 {
+        if (self.git_dir) |known| return known;
         const out = try run(arena, self.io, self.root, &.{ "git", "rev-parse", "--absolute-git-dir" });
         return std.mem.trim(u8, out, "\r\n");
     }
@@ -477,7 +479,7 @@ pub const Repo = struct {
         return current;
     }
 
-    pub fn snapshot(self: Repo, arena: Allocator, limit: u32) Error!Snapshot {
+    pub fn snapshot(self: Repo, arena: Allocator, limit: u32, scope: Snapshot.Scope) Error!Snapshot {
         var limit_buf: [16]u8 = undefined;
         const limit_arg = std.fmt.bufPrint(&limit_buf, "{d}", .{limit}) catch unreachable;
         var merging: Job = .start(self.io, self.root, &merge_argv);
@@ -497,6 +499,14 @@ pub const Repo = struct {
         defer stashed.drop(self.io);
         var settings: Job = .start(self.io, self.root, &.{ "git", "config", "--list", "-z" });
         defer settings.drop(self.io);
+        var current: Job = .start(self.io, self.root, &status_argv);
+        defer current.drop(self.io);
+        var changing: ChangeJobs = .start(self);
+        defer changing.drop(self.io);
+        var shown: Job = .start(self.io, self.root, &(show_argv ++ .{"HEAD"}));
+        defer shown.drop(self.io);
+        var located: Job = .start(self.io, self.root, &.{ "git", "rev-parse", "--absolute-git-dir" });
+        defer located.drop(self.io);
         var pointing: Job = .start(self.io, self.root, &.{ "git", "for-each-ref", "--format=%(refname)\x1f%(symref:short)", "refs/remotes/*/HEAD" });
         defer pointing.drop(self.io);
 
@@ -504,8 +514,10 @@ pub const Repo = struct {
         const jobs = try arena.alloc(Job, list.len);
         for (jobs) |*job| job.* = .{};
         defer for (jobs) |*job| job.drop(self.io);
+        var late = false;
         for (list, jobs) |wt, *job| {
-            if (!wt.bare) job.* = .start(self.io, wt.path, &status_argv);
+            if (wt.bare or std.mem.eql(u8, wt.path, self.root)) continue;
+            if (scope == .first_frame) late = true else job.* = .start(self.io, wt.path, &status_argv);
         }
 
         const merge_head = merging.finish(arena, self.io);
@@ -527,9 +539,17 @@ pub const Repo = struct {
             error.GitFailed => null,
             else => |e| return e,
         };
+        const git_dir: ?[]const u8 = if (located.finish(arena, self.io)) |out| std.mem.trim(u8, out, "\r\n") else |_| null;
+        const own_status: ?[]const u8 = current.finish(arena, self.io) catch null;
+        const head: ?Details = if (shown.finish(arena, self.io)) |out| parseDetails(arena, out) catch null else |_| null;
+        const changed: ?Details = self.finishChanges(arena, &changing) catch null;
         for (list, jobs) |*wt, *job| {
             if (wt.bare) continue;
-            wt.status = parseStatus(job.finish(arena, self.io) catch continue);
+            if (std.mem.eql(u8, wt.path, self.root)) {
+                if (own_status) |out| wt.status = parseStatus(out);
+            } else if (!late) {
+                wt.status = parseStatus(job.finish(arena, self.io) catch continue);
+            }
         }
         var merge: Merge = .{};
         if (merge_head) |_| {
@@ -547,7 +567,27 @@ pub const Repo = struct {
             .stashes = stash_list,
             .config = config,
             .remote_heads = remote_heads,
+            .git_dir = git_dir,
+            .changes = changed,
+            .head = head,
+            .late = late,
         };
+    }
+
+    pub fn otherStatuses(self: Repo, arena: Allocator, known: []const Worktree) Error![]Worktree {
+        const list = try arena.dupe(Worktree, known);
+        const jobs = try arena.alloc(Job, list.len);
+        for (jobs) |*job| job.* = .{};
+        defer for (jobs) |*job| job.drop(self.io);
+        for (list, jobs) |wt, *job| {
+            if (wt.bare or std.mem.eql(u8, wt.path, self.root)) continue;
+            job.* = .start(self.io, wt.path, &status_argv);
+        }
+        for (list, jobs) |*wt, *job| {
+            if (job.child == null and job.failure == null) continue;
+            wt.status = parseStatus(job.finish(arena, self.io) catch continue);
+        }
+        return list;
     }
 
     pub fn stashes(self: Repo, arena: Allocator) Error![]Commit {
@@ -578,12 +618,14 @@ pub const Repo = struct {
     }
 
     pub fn changes(self: Repo, arena: Allocator) Error!Details {
+        var jobs: ChangeJobs = .start(self);
+        defer jobs.drop(self.io);
+        return self.finishChanges(arena, &jobs);
+    }
+
+    fn finishChanges(self: Repo, arena: Allocator, jobs: *ChangeJobs) Error!Details {
         var files: std.ArrayList(FileChange) = .empty;
-        var others: Job = .start(self.io, self.root, &.{ "git", "ls-files", "--others", "--exclude-standard", "-z" });
-        defer others.drop(self.io);
-        var against_head: Job = .start(self.io, self.root, &.{ "git", "diff", "--numstat", "-z", "--no-renames", "HEAD", "--" });
-        defer against_head.drop(self.io);
-        const tracked = against_head.finish(arena, self.io) catch |err| switch (err) {
+        const tracked = jobs.against_head.finish(arena, self.io) catch |err| switch (err) {
             error.GitFailed => try run(arena, self.io, self.root, &.{
                 "git", "diff", "--numstat", "-z", "--no-renames", try self.base(arena), "--",
             }),
@@ -592,7 +634,7 @@ pub const Repo = struct {
         var records = std.mem.tokenizeScalar(u8, tracked, 0);
         while (records.next()) |record| try parseNumstat(arena, record, &files);
 
-        const untracked = try others.finish(arena, self.io);
+        const untracked = try jobs.others.finish(arena, self.io);
         var paths = std.mem.tokenizeScalar(u8, untracked, 0);
         while (paths.next()) |path| {
             try files.append(arena, .{ .added = self.lineCount(arena, path), .deleted = 0, .path = path });
@@ -698,17 +740,14 @@ pub const Repo = struct {
     }
 
     pub fn details(self: Repo, arena: Allocator, hash: []const u8) Error!Details {
-        const out = try run(arena, self.io, self.root, &.{
-            "git",       "show", "--numstat", "--diff-merges=first-parent", "--date=format:%Y-%m-%d %H:%M",
-            show_format, hash,
-        });
-        return parseDetails(arena, out);
+        return parseDetails(arena, try run(arena, self.io, self.root, &(show_argv ++ .{hash})));
     }
 };
 
+const show_argv = [_][]const u8{ "git", "show", "--numstat", "--diff-merges=first-parent", "--date=format:%Y-%m-%d %H:%M", show_format };
 const merge_argv = [_][]const u8{ "git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD" };
 const status_argv = [_][]const u8{ "git", "status", "--porcelain=v2", "--branch", "--untracked-files=all" };
-const stash_argv = [_][]const u8{ "git", "stash", "list", log_format };
+const stash_argv = [_][]const u8{ "git", "log", "-g", "--first-parent", log_format, "refs/stash", "--" };
 const branches_argv = [_][]const u8{ "git", "for-each-ref", "--sort=-committerdate", branch_format, "refs/heads" };
 const remotes_argv = [_][]const u8{
     "git",                                        "for-each-ref", "--sort=-committerdate",
@@ -724,6 +763,29 @@ pub const Snapshot = struct {
     stashes: []Commit,
     config: ?[]const u8,
     remote_heads: ?[]const u8,
+    git_dir: ?[]const u8,
+    changes: ?Details,
+    head: ?Details,
+    late: bool,
+
+    pub const Scope = enum { everything, first_frame };
+};
+
+const ChangeJobs = struct {
+    others: Job,
+    against_head: Job,
+
+    fn start(repo: Repo) ChangeJobs {
+        return .{
+            .others = .start(repo.io, repo.root, &.{ "git", "ls-files", "--others", "--exclude-standard", "-z" }),
+            .against_head = .start(repo.io, repo.root, &.{ "git", "diff", "--numstat", "-z", "--no-renames", "HEAD", "--" }),
+        };
+    }
+
+    fn drop(jobs: *ChangeJobs, io: Io) void {
+        jobs.others.drop(io);
+        jobs.against_head.drop(io);
+    }
 };
 
 const Job = struct {
