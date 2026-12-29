@@ -21,7 +21,6 @@ for target in $targets; do
   cp "$stage/build/bin/gitte" "$stage/gitte"
   rm -rf "$stage/build"
   cp "$root/LICENSE" "$root/README.md" "$stage/"
-  cp -R "$root/licenses" "$stage/"
   tar -C "$dist" -czf "$dist/$name.tar.gz" "$name"
   rm -rf "$stage"
 done
