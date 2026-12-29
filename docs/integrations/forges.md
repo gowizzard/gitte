@@ -31,4 +31,6 @@ A new request is sent as JSON. Both services answer `201 Created` with the reque
 
 - **Creating a pull request on github.com** worked on 2026-12-28 with the login git has stored, once with `gitte request` and once from the interface. Asking again returned the open request with `created: false`.
 
-Not checked: creating a merge request on GitLab and whether the login git has stored may write there, an observed refusal of either service, GitHub Enterprise, GitLab pipelines for merge requests from forks, and commit statuses of services that still use the old status API of GitHub instead of check runs.
+- **Creating a merge request on a self-hosted GitLab** worked on 2026-12-29 with gitte 0.5.1 and the login git has stored, without `GITLAB_TOKEN`: `gitte request --draft --target main --title … --text …` created a draft, asking again returned it with `created: false`, and `gitte remote` showed it together with the running pipeline.
+
+Not checked: creating a merge request from the interface on GitLab, gitlab.com, an observed refusal of either service, GitHub Enterprise, GitLab pipelines for merge requests from forks, and commit statuses of services that still use the old status API of GitHub instead of check runs.
