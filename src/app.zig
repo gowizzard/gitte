@@ -369,6 +369,10 @@ pub const App = struct {
         self.tty = &tty;
         self.loop = &loop;
 
+        if (self.start == .browse) {
+            try self.reload();
+            self.loadDetails();
+        }
         try self.enterScreen();
         defer self.links.clear(&vx, tty.writer());
         defer self.reportStatus(null);
@@ -403,10 +407,12 @@ pub const App = struct {
             if (self.inbox.len > 0) self.gpa.free(self.inbox);
         }
 
-        self.reportStatus(.working);
         switch (self.start) {
-            .browse => try self.reload(),
-            .diff => |diff| try self.showDiffOf(diff.target, diff.file, diff.only),
+            .browse => {},
+            .diff => |diff| {
+                self.reportStatus(.working);
+                try self.showDiffOf(diff.target, diff.file, diff.only);
+            },
         }
         self.reportStatus(.idle);
 
@@ -3102,15 +3108,19 @@ pub const App = struct {
             };
             const name = fit(arena, win, if (ref.kind == .stash) "stash" else ref.name, room);
             col = self.drawCap(win, col + gap, y, style.bg, bg, .left);
-            col = put(win, col, y, limit - col, prefix, style);
-            col = put(win, col, y, room, name, style);
+            const body = col;
+            col = put(win, col, y, limit - col, prefix, self.labelStyle(style, bg));
+            col = put(win, col, y, room, name, self.labelStyle(style, bg));
+            self.links.body(win, body, y, col - body, graph_view.rgb(style.bg, self.theme.bg));
             var end_color = style.bg;
             if (ref.kind == .local) {
                 if (pairedRemote(refs, ref.name)) |remote| {
                     const origin, _ = std.mem.cutScalar(u8, remote, '/') orelse unreachable;
                     if (col + win.gwidth(origin) + 2 <= limit) {
-                        col = put(win, col, y, 1, " ", remote_style);
-                        col = put(win, col, y, limit - col - 1, origin, remote_style);
+                        const paired = col;
+                        col = put(win, col, y, 1, " ", self.labelStyle(remote_style, bg));
+                        col = put(win, col, y, limit - col - 1, origin, self.labelStyle(remote_style, bg));
+                        self.links.body(win, paired, y, col - paired, graph_view.rgb(remote_style.bg, self.theme.bg));
                         end_color = remote_style.bg;
                     }
                 }
@@ -3118,6 +3128,11 @@ pub const App = struct {
             col = self.drawCap(win, col, y, end_color, bg, .right);
         }
         return col;
+    }
+
+    fn labelStyle(self: *const App, style: Style, bg: Color) Style {
+        if (!self.links.hasCap(graph_view.rgb(style.bg, self.theme.bg))) return style;
+        return .{ .fg = style.fg, .bg = bg, .bold = style.bold };
     }
 
     fn drawCap(self: *App, win: Window, col: u16, y: u16, fill: Color, bg: Color, side: graph_view.Side) u16 {

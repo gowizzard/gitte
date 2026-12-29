@@ -8,7 +8,7 @@ pub const Side = enum { left, right };
 
 const fallback: Size = .{ .width = 12, .height = 24 };
 const line_columns = 32;
-const columns = line_columns + 2;
+const columns = line_columns + 3;
 const lanes = Theme.lane_count;
 const rows = lanes * 2 + 2;
 const samples = 4;
@@ -36,7 +36,9 @@ pub const Links = struct {
             const color = colors[row];
             for (0..width) |x| {
                 const column: u16 = @intCast(x / tile.width);
-                const alpha = if (column >= line_columns)
+                const alpha = if (column == line_columns + 2)
+                    capCoverage(.left, tile.width - 1, y % tile.height, tile)
+                else if (column >= line_columns)
                     capCoverage(if (column == line_columns) .left else .right, x % tile.width, y % tile.height, tile)
                 else if (row < lanes)
                     coverage(@intCast(column % 16), column < 16, x % tile.width, y % tile.height, tile)
@@ -64,7 +66,7 @@ pub const Links = struct {
     pub fn draw(self: Links, win: vaxis.Window, col: u16, row: u16, cell: graph.Cell) void {
         if (cell.edges() == 0) return;
         const column = @as(u16, cell.edges()) + (if (cell.node) @as(u16, 0) else 16);
-        self.place(win, col, row, column, cell.lane % lanes);
+        self.place(win, col, row, 1, column, cell.lane % lanes, 0);
     }
 
     pub fn hasCap(self: Links, color: [3]u8) bool {
@@ -73,7 +75,12 @@ pub const Links = struct {
 
     pub fn cap(self: Links, win: vaxis.Window, col: u16, row: u16, color: [3]u8, side: Side) void {
         const tile_row = self.rowOf(color) orelse return;
-        self.place(win, col, row, if (side == .left) line_columns else line_columns + 1, tile_row);
+        self.place(win, col, row, 1, if (side == .left) line_columns else line_columns + 1, tile_row, -1);
+    }
+
+    pub fn body(self: Links, win: vaxis.Window, col: u16, row: u16, width: u16, color: [3]u8) void {
+        const tile_row = self.rowOf(color) orelse return;
+        if (width > 0) self.place(win, col, row, width, line_columns + 2, tile_row, -1);
     }
 
     fn rowOf(self: Links, color: [3]u8) ?u16 {
@@ -83,10 +90,11 @@ pub const Links = struct {
         return null;
     }
 
-    fn place(self: Links, win: vaxis.Window, col: u16, row: u16, column: u16, tile_row: u16) void {
+    fn place(self: Links, win: vaxis.Window, col: u16, row: u16, width: u16, column: u16, tile_row: u16, z_index: i32) void {
         const image = self.image orelse return;
-        image.draw(win.child(.{ .x_off = col, .y_off = row, .width = 1, .height = 1 }), .{
+        image.draw(win.child(.{ .x_off = col, .y_off = row, .width = width, .height = 1 }), .{
             .scale = .fill,
+            .z_index = z_index,
             .clip_region = .{
                 .x = column * self.tile.width,
                 .y = tile_row * self.tile.height,
@@ -182,16 +190,17 @@ fn corner(up: bool, east: bool, x: usize, y: usize, tile: Size) u8 {
 
 fn capCoverage(side: Side, x: usize, y: usize, tile: Size) u8 {
     const width: f32 = @floatFromInt(tile.width);
-    const height: f32 = @floatFromInt(tile.height);
+    const inset: f32 = @floatFromInt(@max(1, (tile.height + 6) / 12));
+    const height = @as(f32, @floatFromInt(tile.height)) - 2 * inset;
     const body: f32 = @floatFromInt((tile.width + 1) / 2);
     const radius = @min(body, @max(2, height / 5));
     var hits: u32 = 0;
     for (0..samples) |sub_y| {
         for (0..samples) |sub_x| {
             const raw_x = @as(f32, @floatFromInt(x)) + (@as(f32, @floatFromInt(sub_x)) + 0.5) / samples;
-            const sy = @as(f32, @floatFromInt(y)) + (@as(f32, @floatFromInt(sub_y)) + 0.5) / samples;
+            const sy = @as(f32, @floatFromInt(y)) + (@as(f32, @floatFromInt(sub_y)) + 0.5) / samples - inset;
             const sx = (if (side == .left) raw_x else width - raw_x) - (width - body);
-            if (sx < 0) continue;
+            if (sx < 0 or sy < 0 or sy > height) continue;
             const edge_y = @min(sy, height - sy);
             if (sx >= radius or edge_y >= radius) {
                 hits += 1;
@@ -242,13 +251,15 @@ test "lines between commits are as thick as the ones at a commit and meet at eve
     }
 }
 
-test "label ends fill the inner half and round only the outer corners" {
+test "labels leave a gap above and below and round only the outer corners" {
     const tile: Size = .{ .width = 16, .height = 34 };
     try std.testing.expectEqual(0, capCoverage(.left, 0, 17, tile));
-    try std.testing.expectEqual(255, capCoverage(.left, 15, 0, tile));
+    try std.testing.expectEqual(0, capCoverage(.left, 15, 0, tile));
+    try std.testing.expectEqual(0, capCoverage(.left, 15, 33, tile));
+    try std.testing.expectEqual(255, capCoverage(.left, 15, 3, tile));
     try std.testing.expectEqual(255, capCoverage(.left, 8, 17, tile));
     try std.testing.expectEqual(0, capCoverage(.left, 8, 0, tile));
-    try std.testing.expectEqual(255, capCoverage(.right, 0, 33, tile));
-    try std.testing.expectEqual(0, capCoverage(.right, 7, 33, tile));
+    try std.testing.expectEqual(255, capCoverage(.right, 0, 30, tile));
+    try std.testing.expectEqual(0, capCoverage(.right, 7, 30, tile));
     try std.testing.expectEqual(0, capCoverage(.right, 15, 17, tile));
 }

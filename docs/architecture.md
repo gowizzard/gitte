@@ -21,6 +21,10 @@
 | `src/skill.zig` | prints and installs the skill for coding agents | only `std` |
 | `src/main.zig` | arguments, subcommand `show`, dispatch to `cli.zig` | everything |
 
+## Startup
+
+In the browse view `App.run` loads the repository and the details of the first row before it switches to the alternate screen, and draws the first frame as soon as the terminal has answered the capability queries. Loading after the switch left the screen empty for the whole load, about 175 ms in the demo repository against about 7 ms now (measured on 2026-12-29 with a debug build and a simulated terminal that answers at once). The load time itself is unchanged; it passes while the shell is still visible.
+
 ## Graph layout
 
 Every row is a commit. A lane is a column that waits for a certain commit.
@@ -31,7 +35,7 @@ Every row is a commit. A lane is a column that waits for a certain commit.
 - The layout uses two cells per lane. When the graph would be clipped, the view drops the gaps between lanes on both rows. Each lane keeps its color.
 - A node keeps its incoming and outgoing edges even though its text glyph is a dot. With Kitty graphics, `Links` sends one compressed image of tiles: every direction combination of a line in every lane color, once with a gap for the commit marker and once running through, plus the two ends of a label in every label color. Every cell of the graph that has an edge shows its tile, and the text under a line without a marker is a space. Drawing only the marker cells as graphics made the lines change thickness next to every commit, because the terminal draws its own box characters thinner (seen in Rex on 2026-12-29). A tile is as large as a cell in pixels when the terminal reports its size, so nothing is scaled; a line is an eighth of the cell width. The image is replaced when the cell size or a color changes.
 - Every row remembers in `below` which lanes continue under it. The narrow view uses this for the second row of a commit. Without graphics, including `NO_COLOR` and tmux placeholder mode, other views also leave a row for the connections when space allows. Search results have no edges.
-- A label ends in half a cell of its color on each side, so two labels next to each other keep a full cell of distance. With graphics the outer corners are rounded with a radius of a fifth of the cell height, without graphics the ends are the half blocks `▐` and `▌`. Full semicircles were tried first and made neighboring labels look glued together (feedback from Jonas Kwiedor, 2026-12-29). The background outside the ends follows the selection. A local branch and its matching remote share one label when both fit, with a straight edge between the two colors.
+- A label ends in half a cell of its color on each side, so two labels next to each other keep a full cell of distance. With graphics the whole label is a shape under the text (Kitty z-index -1): it leaves about a twelfth of the cell height free above and below, so labels on neighboring rows do not touch, and its outer corners are rounded. The text cells then carry the background of the row. Without graphics the label is the cell background with the half blocks `▐` and `▌` as ends, and labels on neighboring rows touch. Full semicircles on a full-height background were tried first and made neighboring labels look glued together (feedback from Jonas Kwiedor, 2026-12-29). The background outside the ends follows the selection. A local branch and its matching remote share one label when both fit, with a straight edge between the two colors.
 
 ## Rows that are not commits
 
