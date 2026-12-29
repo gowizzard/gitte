@@ -64,7 +64,7 @@ The file list uses the same selection and scroll position logic at every width. 
 Decision with Jonas Kwiedor, 2026-12-27: the tool may do a lot but must never look overloaded, see `docs/product.md`. So actions that are not needed all the time have no place of their own on the screen. The footer has one entry `more` (`.`), which opens a sheet at the bottom (`App.menu`, `App.menuItems`, `App.drawMenu`).
 
 - `menuItems` builds the list for the selected row and the focus: search, copy, undo, new branch and new worktree on a commit; copy and worktree on a branch; copy and remove on a worktree; the link of the merge or pull request when there is one.
-- Every entry carries its key. The key works without opening the list. In the narrow view the keys are hidden and each entry gets two rows when space allows. The list includes `view all files` when there is no detail column and the actions that could not fit on the card. In short panes the list scrolls with the selection.
+- Every entry carries its key. The key works without opening the list. In the narrow view the keys are hidden and each entry gets two rows when space allows. The card marks its file count with `all ›` and makes that row a link to the whole list when files are hidden, so the list is reachable without `more`. The list includes `view all files` when there is no detail column and the actions that could not fit on the card. In short panes the list scrolls with the selection.
 - While the list is open it takes all keys and clicks. A click outside closes it.
 - The tab bar of the narrow view gives every field the width of its label once the labels no longer fit equal fields, so five entries still fit 27 columns.
 

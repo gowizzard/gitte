@@ -1538,7 +1538,6 @@ pub const App = struct {
                             .title = text,
                         }) catch |err| {
                             self.reportStatus(.idle);
-                            self.input = null;
                             return self.setError(switch (err) {
                                 error.OutOfMemory => return err,
                                 error.NoLogin => "git has no login stored for the host, see gitte remote --help",
@@ -1549,7 +1548,6 @@ pub const App = struct {
                         };
                         self.reportStatus(.idle);
                         const found = made.request orelse {
-                            self.input = null;
                             var reason_buf: [160]u8 = undefined;
                             const reason = if (made.problem.len > 0) made.problem else "the host refused it without a reason";
                             const len = @min(reason.len, reason_buf.len);
@@ -2989,7 +2987,14 @@ pub const App = struct {
         const plus = std.fmt.allocPrint(arena, "+{d}", .{added}) catch return;
         col = put(win, col + 1, y, width, plus, .{ .fg = self.theme.positive() });
         const minus = std.fmt.allocPrint(arena, "−{d}", .{deleted}) catch return;
-        _ = put(win, col + 1, y, width, minus, .{ .fg = self.theme.negative() });
+        col = put(win, col + 1, y, width, minus, .{ .fg = self.theme.negative() });
+        const hidden = !active and details.files.len + y + 1 > win.height;
+        if (hidden) {
+            const all = "all ›";
+            const all_width = win.gwidth(all);
+            if (col + 2 + all_width <= win.width - 1) _ = put(win, win.width - 1 - all_width, y, win.width, all, .{ .fg = self.theme.accent() });
+            self.addHit(origin_x, origin_x + win.width, origin_y + y, .focus_files);
+        }
         y += 1;
 
         self.layout.files_x = origin_x;
