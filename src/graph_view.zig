@@ -10,7 +10,7 @@ const fallback: Size = .{ .width = 12, .height = 24 };
 const line_columns = 32;
 const columns = line_columns + 3;
 const lanes = Theme.lane_count;
-const rows = lanes * 2 + 2;
+const rows = lanes * 2 + 4;
 const samples = 4;
 
 pub const Links = struct {
@@ -37,7 +37,7 @@ pub const Links = struct {
             for (0..width) |x| {
                 const column: u16 = @intCast(x / tile.width);
                 const alpha = if (column == line_columns + 2)
-                    capCoverage(.left, tile.width - 1, y % tile.height, tile)
+                    255 - capCoverage(.left, tile.width - 1, y % tile.height, tile)
                 else if (column >= line_columns)
                     capCoverage(if (column == line_columns) .left else .right, x % tile.width, y % tile.height, tile)
                 else if (row < lanes)
@@ -66,7 +66,7 @@ pub const Links = struct {
     pub fn draw(self: Links, win: vaxis.Window, col: u16, row: u16, cell: graph.Cell) void {
         if (cell.edges() == 0) return;
         const column = @as(u16, cell.edges()) + (if (cell.node) @as(u16, 0) else 16);
-        self.place(win, col, row, 1, column, cell.lane % lanes, 0);
+        self.place(win, col, row, column, cell.lane % lanes);
     }
 
     pub fn hasCap(self: Links, color: [3]u8) bool {
@@ -75,12 +75,12 @@ pub const Links = struct {
 
     pub fn cap(self: Links, win: vaxis.Window, col: u16, row: u16, color: [3]u8, side: Side) void {
         const tile_row = self.rowOf(color) orelse return;
-        self.place(win, col, row, 1, if (side == .left) line_columns else line_columns + 1, tile_row, -1);
+        self.place(win, col, row, if (side == .left) line_columns else line_columns + 1, tile_row);
     }
 
-    pub fn body(self: Links, win: vaxis.Window, col: u16, row: u16, width: u16, color: [3]u8) void {
-        const tile_row = self.rowOf(color) orelse return;
-        if (width > 0) self.place(win, col, row, width, line_columns + 2, tile_row, -1);
+    pub fn trim(self: Links, win: vaxis.Window, col: u16, row: u16, width: u16, background: [3]u8) void {
+        const tile_row = self.rowOf(background) orelse return;
+        for (0..width) |offset| self.place(win, col + @as(u16, @intCast(offset)), row, line_columns + 2, tile_row);
     }
 
     fn rowOf(self: Links, color: [3]u8) ?u16 {
@@ -90,11 +90,10 @@ pub const Links = struct {
         return null;
     }
 
-    fn place(self: Links, win: vaxis.Window, col: u16, row: u16, width: u16, column: u16, tile_row: u16, z_index: i32) void {
+    fn place(self: Links, win: vaxis.Window, col: u16, row: u16, column: u16, tile_row: u16) void {
         const image = self.image orelse return;
-        image.draw(win.child(.{ .x_off = col, .y_off = row, .width = width, .height = 1 }), .{
+        image.draw(win.child(.{ .x_off = col, .y_off = row, .width = 1, .height = 1 }), .{
             .scale = .fill,
-            .z_index = z_index,
             .clip_region = .{
                 .x = column * self.tile.width,
                 .y = tile_row * self.tile.height,
@@ -121,6 +120,8 @@ fn palette(theme: *const Theme) [rows][3]u8 {
     }
     colors[lanes * 2] = rgb(theme.selection(false), theme.bg);
     colors[lanes * 2 + 1] = rgb(theme.tint(theme.warning_rgb), theme.bg);
+    colors[lanes * 2 + 2] = theme.bg;
+    colors[lanes * 2 + 3] = rgb(theme.selection(true), theme.bg);
     return colors;
 }
 
@@ -190,7 +191,7 @@ fn corner(up: bool, east: bool, x: usize, y: usize, tile: Size) u8 {
 
 fn capCoverage(side: Side, x: usize, y: usize, tile: Size) u8 {
     const width: f32 = @floatFromInt(tile.width);
-    const inset: f32 = @floatFromInt(@max(1, (tile.height + 6) / 12));
+    const inset: f32 = @floatFromInt(@max(1, (tile.height + 8) / 16));
     const height = @as(f32, @floatFromInt(tile.height)) - 2 * inset;
     const body: f32 = @floatFromInt((tile.width + 1) / 2);
     const radius = @min(body, @max(2, height / 5));
@@ -256,7 +257,7 @@ test "labels leave a gap above and below and round only the outer corners" {
     try std.testing.expectEqual(0, capCoverage(.left, 0, 17, tile));
     try std.testing.expectEqual(0, capCoverage(.left, 15, 0, tile));
     try std.testing.expectEqual(0, capCoverage(.left, 15, 33, tile));
-    try std.testing.expectEqual(255, capCoverage(.left, 15, 3, tile));
+    try std.testing.expectEqual(255, capCoverage(.left, 15, 2, tile));
     try std.testing.expectEqual(255, capCoverage(.left, 8, 17, tile));
     try std.testing.expectEqual(0, capCoverage(.left, 8, 0, tile));
     try std.testing.expectEqual(255, capCoverage(.right, 0, 30, tile));

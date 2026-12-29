@@ -19,6 +19,7 @@ pub const Theme = struct {
 
     bg: [3]u8 = .{ 0x1c, 0x1e, 0x26 },
     dark: bool = true,
+    reported: bool = false,
 
     accent_rgb: [3]u8 = .{ 0x2e, 0xce, 0x9d },
     warning_rgb: [3]u8 = .{ 0xf2, 0xca, 0x33 },
@@ -27,6 +28,7 @@ pub const Theme = struct {
 
     pub fn setBackground(self: *Theme, rgb: [3]u8) void {
         self.bg = rgb;
+        self.reported = true;
         const luminance = @as(u32, rgb[0]) * 299 + @as(u32, rgb[1]) * 587 + @as(u32, rgb[2]) * 114;
         self.dark = luminance < 128_000;
     }
