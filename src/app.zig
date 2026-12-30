@@ -32,7 +32,10 @@ const wheel_step = 3;
 const max_list_width = 150;
 const two_line_width = 60;
 
+const DetailsResult = struct { bytes: ?[]u8, serial: u32 };
+
 const Event = union(enum) {
+    details,
     key_press: Key,
     mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
@@ -266,6 +269,16 @@ pub const App = struct {
     filter_buf: [240]u8 = undefined,
     filter_len: usize = 0,
     menu: ?usize = null,
+    details_lock: Io.Mutex = .init,
+    details_wake: Io.Event = .unset,
+    details_done: Io.Event = .unset,
+    details_hash_buf: [64]u8 = undefined,
+    details_hash_len: usize = 0,
+    details_serial: u32 = 0,
+    details_result: ?DetailsResult = null,
+    details_pending: bool = false,
+    details_worker: bool = false,
+    details_failed: bool = false,
     remote_lock: Io.Mutex = .init,
     remote_wake: Io.Event = .unset,
     remote_query: RemoteQuery = .{},
@@ -380,6 +393,16 @@ pub const App = struct {
         self.tty = &tty;
         self.loop = &loop;
 
+        var details_task: ?std.Io.Future(void) = null;
+        if (self.start == .browse) {
+            details_task = self.io.concurrent(App.detailsInBackground, .{@as(*anyopaque, self)}) catch null;
+            self.details_worker = details_task != null;
+        }
+        defer if (details_task) |*task| {
+            task.cancel(self.io);
+            if (self.details_result) |left| if (left.bytes) |unused| self.gpa.free(unused);
+            self.details_result = null;
+        };
         try self.enterScreen();
         if (self.start == .browse) {
             self.first_load = true;
@@ -796,9 +819,101 @@ pub const App = struct {
         _ = self.details_arena.reset(.retain_capacity);
         const arena = self.details_arena.allocator();
         const commit = self.commits[self.selected];
-        self.details = switch (commit.kind) {
-            .changes => self.loaded_changes orelse (self.repo.changes(arena) catch null),
-            else => self.headDetails(commit.hash) orelse (self.repo.details(arena, commit.hash) catch null),
+        self.details_pending = false;
+        self.details_failed = false;
+        self.details_lock.lockUncancelable(self.io);
+        self.details_serial +%= 1;
+        self.details_lock.unlock(self.io);
+        if (commit.kind == .changes) {
+            self.details = self.loaded_changes orelse (self.repo.changes(arena) catch null);
+            return;
+        }
+        if (self.headDetails(commit.hash)) |known| {
+            self.details = known;
+            return;
+        }
+        if (!self.details_worker or commit.hash.len > self.details_hash_buf.len) {
+            self.details = self.repo.details(arena, commit.hash) catch null;
+            return;
+        }
+        self.details_lock.lockUncancelable(self.io);
+        @memcpy(self.details_hash_buf[0..commit.hash.len], commit.hash);
+        self.details_hash_len = commit.hash.len;
+        self.details_lock.unlock(self.io);
+        self.details_pending = true;
+        self.details_done.reset();
+        self.details_wake.set(self.io);
+        self.details_done.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(40), .clock = .awake } }) catch {};
+        self.takeDetails();
+    }
+
+    fn takeDetails(self: *App) void {
+        self.details_lock.lockUncancelable(self.io);
+        const result = self.details_result;
+        self.details_result = null;
+        self.details_lock.unlock(self.io);
+        const found = result orelse return;
+        defer if (found.bytes) |bytes| self.gpa.free(bytes);
+        if (found.serial != self.details_serial or !self.details_pending) return;
+        self.details_pending = false;
+        const bytes = found.bytes orelse {
+            self.details_failed = true;
+            return;
+        };
+        const arena = self.details_arena.allocator();
+        const copy = arena.dupe(u8, bytes) catch return;
+        self.details = git.parseDetails(arena, copy) catch null;
+    }
+
+    fn detailsInBackground(context: *anyopaque) void {
+        const self: *App = @ptrCast(@alignCast(context));
+        const repo = self.backgroundRepo();
+        const Raced = union(enum) { output: git.Error![]u8, late: Io.Cancelable!void, again: Io.Cancelable!void };
+        self.details_wake.wait(self.io) catch return;
+        while (true) {
+            self.details_wake.reset();
+            var hash_buf: [64]u8 = undefined;
+            self.details_lock.lockUncancelable(self.io);
+            const serial = self.details_serial;
+            const hash = hash_buf[0..self.details_hash_len];
+            @memcpy(hash, self.details_hash_buf[0..hash.len]);
+            self.details_lock.unlock(self.io);
+
+            var results: [3]Raced = undefined;
+            var select: Io.Select(Raced) = .init(self.io, &results);
+            select.concurrent(.output, git.Repo.detailsRaw, .{ repo, self.gpa, hash }) catch return;
+            select.concurrent(.late, Io.Timeout.sleep, .{ Io.Timeout{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }, self.io }) catch {};
+            select.concurrent(.again, Io.Event.wait, .{ &self.details_wake, self.io }) catch {};
+            const first = select.await() catch {
+                dropOutputs(self, &select);
+                return;
+            };
+            var bytes: ?[]u8 = null;
+            var again = false;
+            switch (first) {
+                .output => |output| bytes = output catch null,
+                .late => {},
+                .again => again = true,
+            }
+            dropOutputs(self, &select);
+            if (again) {
+                if (bytes) |unused| self.gpa.free(unused);
+                continue;
+            }
+            self.details_lock.lockUncancelable(self.io);
+            if (self.details_result) |old| if (old.bytes) |unused| self.gpa.free(unused);
+            self.details_result = .{ .bytes = bytes, .serial = serial };
+            self.details_lock.unlock(self.io);
+            self.details_done.set(self.io);
+            _ = self.loop.tryPostEvent(.details) catch {};
+            self.details_wake.wait(self.io) catch return;
+        }
+    }
+
+    fn dropOutputs(self: *App, select: anytype) void {
+        while (select.cancel()) |left| switch (left) {
+            .output => |output| if (output) |unused| self.gpa.free(unused) else |_| {},
+            else => {},
         };
     }
 
@@ -1168,6 +1283,7 @@ pub const App = struct {
                     self.links.disabled = true;
                 }
             },
+            .details => self.takeDetails(),
             .key_press => |key| try self.handleKey(key),
             .paste => |pasted| {
                 defer self.gpa.free(pasted);
@@ -3297,6 +3413,7 @@ pub const App = struct {
         const base: u16 = 3;
         const details = self.details orelse {
             _ = put(win, x, base, width, commit.subject, .{ .bold = true });
+            if (self.details_failed) _ = put(win, x, base + 2, width, "The changes of this commit take too long to show.", .{ .fg = self.theme.muted() });
             return;
         };
 

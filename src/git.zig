@@ -984,6 +984,15 @@ pub const Repo = struct {
         return out.toOwnedSlice(arena);
     }
 
+    pub const details_limit = 8 * 1024 * 1024;
+
+    pub fn detailsRaw(self: Repo, gpa: Allocator, hash: []const u8) Error![]u8 {
+        if (hash.len == 0 or hash[0] == '-') return error.GitFailed;
+        var job: Job = .start(self.io, self.root, self.env, &(show_argv ++ .{ "--end-of-options", hash }));
+        defer job.drop(self.io);
+        return job.finishWithin(gpa, self.io, .limited(details_limit));
+    }
+
     pub fn details(self: Repo, arena: Allocator, hash: []const u8) Error!Details {
         if (hash.len == 0 or hash[0] == '-') return error.GitFailed;
         return parseDetails(arena, try self.read(arena, &(show_argv ++ .{ "--end-of-options", hash })));
@@ -1051,11 +1060,15 @@ const Job = struct {
     }
 
     fn finish(job: *Job, arena: Allocator, io: Io) Error![]u8 {
+        return job.finishWithin(arena, io, .unlimited);
+    }
+
+    fn finishWithin(job: *Job, arena: Allocator, io: Io, limit: Io.Limit) Error![]u8 {
         if (job.failure) |err| return err;
         const child = &(job.child orelse return error.GitFailed);
         var buffer: [4096]u8 = undefined;
         var reader = child.stdout.?.readerStreaming(io, &buffer);
-        const out = reader.interface.allocRemaining(arena, .unlimited) catch |err| switch (err) {
+        const out = reader.interface.allocRemaining(arena, limit) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.GitFailed,
         };

@@ -199,7 +199,7 @@ Use `gitte` for Git work: `gitte status --json`, `gitte diff --json`, `gitte com
 | `gitte diff [REVISION] [PATH...]` | Changes as a patch, with `--json` as a list of files; with `PATH` only these files or folders |
 | `gitte remote` | Pipeline of the newest pushed commit and the open merge or pull request of the branch |
 | `gitte request [--title TEXT] [--draft]` | Open a merge or pull request for the pushed branch, or print the one that is already open |
-| `gitte review`, `gitte review clear` | The comments you left on lines of a diff, and removing them once they are dealt with |
+| `gitte review`, `gitte review clear [ID...]` | The comments you left on lines of a diff, and removing them (all, or only those with the given ids) once they are dealt with |
 | `gitte commit -m MESSAGE [PATH...]` | Commit all uncommitted changes, with `PATH` only these files |
 | `gitte push` | Push the current branch |
 | `gitte pull [--merge]` | Pull, with `--merge` even when both sides have new commits |
