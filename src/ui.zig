@@ -3,6 +3,15 @@ const Allocator = std.mem.Allocator;
 const vaxis = @import("vaxis");
 const Window = vaxis.Window;
 const Style = vaxis.Style;
+const text_rules = @import("gitte").text;
+
+pub var scratch: ?Allocator = null;
+
+pub fn safe(text: []const u8, mode: text_rules.Mode) []const u8 {
+    if (text_rules.isClean(text, mode)) return text;
+    const arena = scratch orelse return "?";
+    return text_rules.clean(arena, text, mode) catch "?";
+}
 
 pub fn put(win: Window, col: u16, row: u16, width: u16, text: []const u8, style: Style) u16 {
     if (width == 0 or col >= win.width or row >= win.height) return col;
@@ -12,17 +21,18 @@ pub fn put(win: Window, col: u16, row: u16, width: u16, text: []const u8, style:
         .width = @min(width, win.width - col),
         .height = 1,
     });
-    const result = area.print(&.{.{ .text = text, .style = style }}, .{ .wrap = .none });
+    const result = area.print(&.{.{ .text = safe(text, .line), .style = style }}, .{ .wrap = .none });
     return col + result.col;
 }
 
-pub fn fit(arena: Allocator, win: Window, text: []const u8, width: u16) []const u8 {
+pub fn fit(arena: Allocator, win: Window, raw: []const u8, width: u16) []const u8 {
     if (width == 0) return "";
+    const text = text_rules.clean(arena, raw, .line) catch return "?";
     if (win.gwidth(text) <= width) return text;
     var used: u16 = 0;
     var end: usize = 0;
-    var it: std.unicode.Utf8Iterator = .{ .bytes = text, .i = 0 };
-    while (it.nextCodepointSlice()) |slice| {
+    while (end < text.len) {
+        const slice = text[end..][0..text_rules.step(text[end..])];
         const next = used + win.gwidth(slice);
         if (next + 1 > width) break;
         used = next;
@@ -35,8 +45,8 @@ pub fn wrapEnd(win: Window, text: []const u8, width: u16) usize {
     var used: u16 = 0;
     var end: usize = 0;
     var soft: usize = 0;
-    var it: std.unicode.Utf8Iterator = .{ .bytes = text, .i = 0 };
-    while (it.nextCodepointSlice()) |slice| {
+    while (end < text.len) {
+        const slice = text[end..][0..text_rules.step(text[end..])];
         const next = used + win.gwidth(slice);
         if (next > width and end > 0) {
             const at_space = slice.len == 1 and slice[0] == ' ';

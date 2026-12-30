@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_rules = @import("text.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -1053,11 +1054,11 @@ pub fn parseLog(arena: Allocator, bytes: []const u8) Allocator.Error![]Commit {
         try commits.append(arena, .{
             .hash = hash,
             .parents = try parents.toOwnedSlice(arena),
-            .author = author,
-            .age = std.mem.cutSuffix(u8, age, " ago") orelse age,
-            .date = date,
+            .author = try text_rules.clean(arena, author, .line),
+            .age = try text_rules.clean(arena, std.mem.cutSuffix(u8, age, " ago") orelse age, .line),
+            .date = try text_rules.clean(arena, date, .line),
             .refs = try parseRefs(arena, refs_raw),
-            .subject = subject,
+            .subject = try text_rules.clean(arena, subject, .line),
         });
     }
     return commits.toOwnedSlice(arena);
@@ -1184,10 +1185,10 @@ pub fn parseDetails(arena: Allocator, bytes: []const u8) Allocator.Error!Details
     var files: std.ArrayList(FileChange) = .empty;
     try parseNumstat(arena, tail, &files);
     return .{
-        .author = author,
-        .email = email,
-        .date = date,
-        .message = message,
+        .author = try text_rules.clean(arena, author, .line),
+        .email = try text_rules.clean(arena, email, .line),
+        .date = try text_rules.clean(arena, date, .line),
+        .message = try text_rules.clean(arena, message, .block),
         .files = try files.toOwnedSlice(arena),
     };
 }

@@ -417,9 +417,9 @@ const Context = struct {
     }
 
     fn emit(self: Context, result: anytype, text: []const u8) !void {
-        if (!self.options.json) return print(self.io, text);
+        if (!self.options.json) return print(self.io, try gitte.text.clean(self.arena, text, .block));
         const json = try std.json.Stringify.valueAlloc(self.arena, result, .{ .whitespace = .indent_2 });
-        try print(self.io, json);
+        try print(self.io, try gitte.text.clean(self.arena, json, .block));
         try print(self.io, "\n");
     }
 
@@ -440,10 +440,10 @@ const Context = struct {
 fn failWith(arena: Allocator, io: Io, json: bool, text: []const u8) noreturn {
     if (json) {
         const body = std.json.Stringify.valueAlloc(arena, .{ .ok = false, .@"error" = text }, .{ .whitespace = .indent_2 }) catch "";
-        print(io, body) catch {};
+        print(io, gitte.text.clean(arena, body, .block) catch "") catch {};
         print(io, "\n") catch {};
     } else {
-        std.debug.print("gitte: {s}\n", .{text});
+        std.debug.print("gitte: {s}\n", .{gitte.text.clean(arena, text, .block) catch "the message cannot be shown"});
     }
     std.process.exit(1);
 }
@@ -843,7 +843,7 @@ fn diff(context: Context) !void {
         else => |e| return e,
     };
     const patch = try context.repo.patch(arena, scope.target, scope.only);
-    if (!context.options.json) return print(context.io, patch);
+    if (!context.options.json) return printText(arena, context.io, patch);
 
     const parsed = try gitte.diff.parse(arena, patch);
     const File = struct { path: []const u8, status: gitte.diff.Status, added: u32, deleted: u32 };
@@ -1084,6 +1084,11 @@ fn select(context: Context) !void {
     if (count == 0) context.fail("no gitte is open for this repository", .{});
     const text = try std.fmt.allocPrint(arena, "selected {s} in {d} open gitte\n", .{ hash[0..@min(hash.len, 7)], count });
     try context.emit(.{ .ok = true, .commit = hash, .instances = count }, text);
+}
+
+fn printText(arena: Allocator, io: Io, text: []const u8) !void {
+    const terminal = Io.File.stdout().isTty(io) catch false;
+    return print(io, if (terminal) try gitte.text.clean(arena, text, .block) else text);
 }
 
 pub fn print(io: Io, text: []const u8) !void {

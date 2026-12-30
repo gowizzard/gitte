@@ -1947,6 +1947,7 @@ pub const App = struct {
 
     fn draw(self: *App) void {
         _ = self.frame_arena.reset(.retain_capacity);
+        ui.scratch = self.frame_arena.allocator();
         self.side_rows = &.{};
         self.hit_count = 0;
         const win = self.vx.window();
@@ -2987,7 +2988,7 @@ pub const App = struct {
         if (commit.kind != .changes and y < win.height) {
             const subject_rows: u16 = if (buttons_row > 0) 1 else 2;
             const subject_area = win.child(.{ .x_off = 1, .y_off = y, .width = width, .height = @min(subject_rows, win.height - y) });
-            const subject_end = subject_area.print(&.{.{ .text = commit.subject, .style = .{ .bold = true } }}, .{ .wrap = if (buttons_row > 0) .none else .word });
+            const subject_end = subject_area.print(&.{.{ .text = ui.safe(commit.subject, .line), .style = .{ .bold = true } }}, .{ .wrap = if (buttons_row > 0) .none else .word });
             y += 1 + @as(u16, @min(subject_end.row, subject_rows - 1));
         }
 
@@ -3217,7 +3218,7 @@ pub const App = struct {
         if (y >= win.height) return;
         const limit = if (self.focus == .files) win.height - 5 else win.height;
         const subject_area = win.child(.{ .x_off = x, .y_off = y, .width = width, .height = limit - y });
-        const subject_end = subject_area.print(&.{.{ .text = subject, .style = .{ .bold = true } }}, .{ .wrap = .word });
+        const subject_end = subject_area.print(&.{.{ .text = ui.safe(subject, .line), .style = .{ .bold = true } }}, .{ .wrap = .word });
         y += @min(subject_end.row + 1, subject_area.height);
 
         const trimmed = std.mem.trim(u8, body, "\r\n");
@@ -3225,7 +3226,7 @@ pub const App = struct {
             y += 1;
             const max_body: u16 = @min(limit - y, 12);
             const body_area = win.child(.{ .x_off = x, .y_off = y, .width = width, .height = max_body });
-            const body_end = body_area.print(&.{.{ .text = trimmed }}, .{ .wrap = .word });
+            const body_end = body_area.print(&.{.{ .text = ui.safe(trimmed, .block) }}, .{ .wrap = .word });
             y += @min(body_end.row + 1, max_body);
         }
 

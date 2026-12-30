@@ -210,7 +210,7 @@ pub const DiffView = struct {
         if (self.info) |info| {
             const subject, _ = std.mem.cutScalar(u8, info.message, '\n') orelse .{ info.message, "" };
             const area = win.child(.{ .x_off = left, .y_off = y, .width = width, .height = @min(3, win.height -| y) });
-            const end = area.print(&.{.{ .text = subject, .style = .{ .bold = true } }}, .{ .wrap = .word });
+            const end = area.print(&.{.{ .text = ui.safe(subject, .line), .style = .{ .bold = true } }}, .{ .wrap = .word });
             y += @as(u16, @min(end.row + 1, 3)) + 1;
             _ = ui.put(win, left, y, width, info.author, .{});
             _ = ui.put(win, left, y + 1, width, info.date, .{ .fg = theme.muted() });
