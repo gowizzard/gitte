@@ -32,6 +32,8 @@ const usage =
     \\  remote         print the pipeline and the merge or pull request of the branch
     \\  request        open a merge or pull request for the branch
     \\  review         print the comments a person left on a diff, or clear them
+    \\  blame          print who changed each line of a file last
+    \\  lost           print commits that no branch contains any more
     \\
     \\Write:
     \\  commit         commit all uncommitted changes
@@ -45,6 +47,10 @@ const usage =
     \\  discard        throw away the changes of files
     \\  abort          abort a merge that stopped at conflicts
     \\  revert         undo a commit with a new commit
+    \\  pick           copy a commit of another branch onto this one
+    \\  reset          move the branch back to an earlier commit
+    \\  tag            name a commit, list, push or delete tags
+    \\  resolve        settle the conflicts of a file for one side
     \\  worktree       open a branch in a second folder, or remove that folder
     \\
     \\Control an open gitte:

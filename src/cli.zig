@@ -7,7 +7,7 @@ const forge = gitte.forge;
 const review = gitte.review;
 const control = @import("control.zig");
 
-pub const Command = enum { status, log, branches, diff, commit, push, pull, @"switch", merge, delete, discard, abort, stash, fetch, reload, select, revert, worktree, remote, review, request };
+pub const Command = enum { status, log, branches, diff, commit, push, pull, @"switch", merge, delete, discard, abort, stash, fetch, reload, select, revert, worktree, remote, review, request, pick, tag, reset, lost, blame, resolve };
 
 const Options = struct {
     path: []const u8 = ".",
@@ -26,6 +26,10 @@ const Options = struct {
     text: ?[]const u8 = null,
     target: ?[]const u8 = null,
     draft: bool = false,
+    file: ?[]const u8 = null,
+    lines: ?[]const u8 = null,
+    mine: bool = false,
+    theirs: bool = false,
 };
 
 const search_depth = 3000;
@@ -63,12 +67,14 @@ fn help(command: Command) []const u8 {
         \\  gitte log
         \\  gitte log -n 50 --json
         \\  gitte log --search "tax" --json
+        \\  gitte log --file src/cart.ts
         \\
         \\Usage:
         \\  gitte log [options]
         \\
         \\Options:
         \\  -n, --limit N      print at most N commits (default 20)
+        \\      --file PATH    only commits that changed this file
         \\      --search TEXT  only commits with TEXT in the message, the author or a
         \\                     branch name, or whose id starts with TEXT; searches
         \\                     the newest 3000 commits and ignores case
@@ -347,6 +353,111 @@ fn help(command: Command) []const u8 {
         \\Options:
         \\
         ++ global_options,
+        .pick =>
+        \\Copy one commit of another branch onto the current branch, as a new
+        \\commit with the same message. If it does not fit without conflicts,
+        \\nothing is changed and the command fails. A merge commit cannot be
+        \\copied this way.
+        \\
+        \\Examples:
+        \\  gitte pick 1a2b3c4
+        \\  gitte pick feature/search --json
+        \\
+        \\Usage:
+        \\  gitte pick REVISION [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .tag =>
+        \\List the tags, or give a commit a name such as a version. A new tag
+        \\exists only here until it is pushed. delete removes the tag here, not
+        \\on the remote.
+        \\
+        \\Examples:
+        \\  gitte tag
+        \\  gitte tag v1.2.0
+        \\  gitte tag v1.2.0 1a2b3c4 -m "Release 1.2.0"
+        \\  gitte tag push v1.2.0
+        \\  gitte tag delete v1.2.0
+        \\
+        \\Usage:
+        \\  gitte tag [options]
+        \\  gitte tag NAME [REVISION] [options]
+        \\  gitte tag push NAME [options]
+        \\  gitte tag delete NAME [options]
+        \\
+        \\Options:
+        \\  -m, --message TEXT  store a message with the tag
+        \\
+        ++ global_options,
+        .reset =>
+        \\Move the current branch back to an earlier commit of its own history.
+        \\Uncommitted changes stay; if they would be lost, nothing happens. It
+        \\refuses when one of the commits after REVISION is already pushed, use
+        \\gitte revert for those. The commits that are left behind are listed
+        \\by gitte lost.
+        \\
+        \\Examples:
+        \\  gitte reset 1a2b3c4
+        \\  gitte reset HEAD~1 --json
+        \\
+        \\Usage:
+        \\  gitte reset REVISION [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .lost =>
+        \\List commits the current folder was on lately that no branch or tag
+        \\contains any more, for example after gitte reset or a deleted branch.
+        \\Bring one back with gitte switch -c NAME HASH.
+        \\
+        \\Examples:
+        \\  gitte lost
+        \\  gitte lost --json
+        \\
+        \\Usage:
+        \\  gitte lost [options]
+        \\
+        \\Options:
+        \\
+        ++ global_options,
+        .blame =>
+        \\Print for every line of a file the commit that changed it last. At
+        \\most 2000 lines are printed, choose a range for longer files.
+        \\
+        \\Examples:
+        \\  gitte blame src/cart.ts
+        \\  gitte blame src/cart.ts -L 40,60 --json
+        \\  gitte blame src/cart.ts --at v1.2.0
+        \\
+        \\Usage:
+        \\  gitte blame FILE [options]
+        \\
+        \\Options:
+        \\  -L, --lines FIRST[,LAST]  only these lines, counted from 1
+        \\      --at REVISION         the file as it was in that commit
+        \\
+        ++ global_options,
+        .resolve =>
+        \\Settle the conflicts of files after a merge stopped. Where both sides
+        \\changed the same lines, the chosen side is kept; everything else the
+        \\merge brought stays. --mine is the branch you are on, --theirs is what
+        \\comes in. Commit afterwards to complete the merge.
+        \\
+        \\Examples:
+        \\  gitte resolve src/cart.ts --mine
+        \\  gitte resolve src/cart.ts src/tax.ts --theirs --json
+        \\
+        \\Usage:
+        \\  gitte resolve FILE... --mine|--theirs [options]
+        \\
+        \\Options:
+        \\      --mine     keep the lines of the current branch
+        \\      --theirs   keep the lines that come in
+        \\
+        ++ global_options,
         .worktree =>
         \\Open a branch in a second folder, or remove such a folder. Without PATH
         \\the folder is created next to the repository and named after it and
@@ -496,6 +607,12 @@ pub fn run(init: std.process.Init, command: Command, args: []const [:0]const u8)
         .review => try reviewCommand(context),
         .request => try requestCommand(context),
         .revert => try revert(context),
+        .pick => try pick(context),
+        .tag => try tagCommand(context),
+        .reset => try reset(context),
+        .lost => try lost(context),
+        .blame => try blame(context),
+        .resolve => try resolve(context),
         .worktree => try worktreeCommand(context),
     }
 }
@@ -520,12 +637,22 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
             options.path = value(arena, io, options.json, args, &index);
         } else if (command == .commit and std.mem.eql(u8, arg, "--amend")) {
             options.amend = true;
-        } else if ((command == .commit or command == .stash) and (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--message"))) {
+        } else if ((command == .commit or command == .stash or command == .tag) and (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--message"))) {
             options.message = value(arena, io, options.json, args, &index);
         } else if (command == .log and (std.mem.eql(u8, arg, "-n") or std.mem.eql(u8, arg, "--limit"))) {
             const text = value(arena, io, options.json, args, &index);
             options.limit = std.fmt.parseInt(u32, text, 10) catch
                 failWith(arena, io, options.json, "--limit needs a number");
+        } else if (command == .log and std.mem.eql(u8, arg, "--file")) {
+            options.file = value(arena, io, options.json, args, &index);
+        } else if (command == .blame and (std.mem.eql(u8, arg, "-L") or std.mem.eql(u8, arg, "--lines"))) {
+            options.lines = value(arena, io, options.json, args, &index);
+        } else if (command == .blame and std.mem.eql(u8, arg, "--at")) {
+            options.revision = value(arena, io, options.json, args, &index);
+        } else if (command == .resolve and std.mem.eql(u8, arg, "--mine")) {
+            options.mine = true;
+        } else if (command == .resolve and std.mem.eql(u8, arg, "--theirs")) {
+            options.theirs = true;
         } else if (command == .log and std.mem.eql(u8, arg, "--search")) {
             options.search = value(arena, io, options.json, args, &index);
         } else if (command == .request and std.mem.eql(u8, arg, "--title")) {
@@ -542,7 +669,7 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
             options.create = true;
         } else if (takesNames(command) and arg.len > 0 and arg[0] != '-') {
             paths.append(arena, arg) catch failWith(arena, io, options.json, "out of memory");
-        } else if ((command == .select or command == .revert) and options.revision == null and arg.len > 0 and arg[0] != '-') {
+        } else if ((command == .select or command == .revert or command == .pick or command == .reset) and options.revision == null and arg.len > 0 and arg[0] != '-') {
             options.revision = arg;
         } else {
             const text = std.fmt.allocPrint(arena, "unexpected argument {s}, see gitte {s} --help", .{
@@ -557,7 +684,7 @@ fn parse(arena: Allocator, io: Io, command: Command, args: []const [:0]const u8)
 
 fn takesNames(command: Command) bool {
     return switch (command) {
-        .commit, .discard, .@"switch", .merge, .delete, .stash, .worktree, .review, .diff => true,
+        .commit, .discard, .@"switch", .merge, .delete, .stash, .worktree, .review, .diff, .tag, .blame, .resolve => true,
         else => false,
     };
 }
@@ -617,7 +744,12 @@ fn appendFile(arena: Allocator, text: *std.ArrayList(u8), added: ?u32, deleted: 
 
 fn log(context: Context) !void {
     const arena = context.arena;
-    const commits = if (context.options.search) |query| try search(context, query) else try context.repo.log(arena, context.options.limit);
+    const commits = if (context.options.file) |path|
+        try fileLog(context, path)
+    else if (context.options.search) |query|
+        try search(context, query)
+    else
+        try context.repo.log(arena, context.options.limit);
 
     var text: std.ArrayList(u8) = .empty;
     for (commits) |entry| {
@@ -630,6 +762,156 @@ fn log(context: Context) !void {
         try text.append(arena, '\n');
     }
     try context.emit(.{ .commits = commits }, text.items);
+}
+
+fn fileLog(context: Context, path: []const u8) ![]git.Commit {
+    const arena = context.arena;
+    const hashes = try context.repo.fileHistory(arena, path, search_depth);
+    var found: std.ArrayList(git.Commit) = .empty;
+    for (try context.repo.log(arena, search_depth)) |entry| {
+        if (found.items.len >= context.options.limit) break;
+        const touched = for (hashes) |hash| {
+            if (std.mem.eql(u8, hash, entry.hash)) break true;
+        } else false;
+        if (!touched) continue;
+        if (context.options.search) |query| {
+            if (!git.matches(entry, query)) continue;
+        }
+        try found.append(arena, entry);
+    }
+    return found.items;
+}
+
+fn pick(context: Context) !void {
+    const arena = context.arena;
+    const revision = context.options.revision orelse context.fail("pick needs a commit, see gitte log", .{});
+    const hash = try context.repo.resolve(arena, revision) orelse context.fail("{s} is not a commit in this repository", .{revision});
+    const outcome = try context.repo.pick(arena, hash);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const current = try context.current();
+    const text = try std.fmt.allocPrint(arena, "copied {s} here as the new commit {s}\n", .{
+        hash[0..@min(hash.len, 7)],
+        current.head[0..@min(current.head.len, 7)],
+    });
+    try context.emit(.{ .ok = true, .picked = hash, .head = current.head }, text);
+}
+
+fn reset(context: Context) !void {
+    const arena = context.arena;
+    const revision = context.options.revision orelse context.fail("reset needs a commit, see gitte log", .{});
+    const hash = try context.repo.resolve(arena, revision) orelse context.fail("{s} is not a commit in this repository", .{revision});
+    const before = try context.current();
+    const outcome = try context.repo.moveBack(arena, hash);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const text = try std.fmt.allocPrint(arena, "went back to {s}, the commits after it are listed by gitte lost (was {s})\n", .{
+        hash[0..@min(hash.len, 7)],
+        before.head[0..@min(before.head.len, 7)],
+    });
+    try context.emit(.{ .ok = true, .head = hash, .was = before.head }, text);
+}
+
+fn lost(context: Context) !void {
+    const arena = context.arena;
+    const list = try context.repo.lost(arena, 50);
+    var lines: std.ArrayList(u8) = .empty;
+    for (list) |entry| {
+        try lines.print(arena, "{s}  {s}  {s}\n", .{ entry.hash[0..@min(entry.hash.len, 7)], entry.age, entry.subject });
+    }
+    try context.emit(.{ .commits = list }, if (list.len == 0) "nothing is lost\n" else lines.items);
+}
+
+fn tagCommand(context: Context) !void {
+    const arena = context.arena;
+    const words = context.options.paths;
+    if (words.len == 0) {
+        const list = try context.repo.tags(arena);
+        var lines: std.ArrayList(u8) = .empty;
+        for (list) |entry| try lines.print(arena, "{s}  {s}\n", .{ entry.hash[0..@min(entry.hash.len, 7)], entry.name });
+        return context.emit(.{ .tags = list }, if (list.len == 0) "no tags\n" else lines.items);
+    }
+    const removes = std.mem.eql(u8, words[0], "delete");
+    const pushes = std.mem.eql(u8, words[0], "push");
+    if (removes or pushes) {
+        if (words.len != 2) context.fail("{s} needs the name of one tag, see gitte tag", .{words[0]});
+        const outcome = if (removes) try context.repo.deleteTag(arena, words[1]) else try context.repo.pushTag(arena, words[1]);
+        _ = context.tell(.reload);
+        if (!outcome.ok) context.fail("{s}", .{outcome.text});
+        const text = try std.fmt.allocPrint(arena, "{s} the tag {s}\n", .{ if (removes) "deleted" else "pushed", words[1] });
+        if (removes) return context.emit(.{ .ok = true, .deleted = words[1] }, text);
+        return context.emit(.{ .ok = true, .pushed = words[1] }, text);
+    }
+    if (words.len > 2) context.fail("tag takes a name and at most one commit", .{});
+    const outcome = try context.repo.createTag(arena, words[0], if (words.len == 2) words[1] else null, context.options.message);
+    _ = context.tell(.reload);
+    if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const hash = try context.repo.resolve(arena, try std.fmt.allocPrint(arena, "refs/tags/{s}", .{words[0]})) orelse "";
+    const text = try std.fmt.allocPrint(arena, "tagged {s} as {s}, push it with gitte tag push {s}\n", .{
+        hash[0..@min(hash.len, 7)], words[0], words[0],
+    });
+    try context.emit(.{ .ok = true, .tag = words[0], .hash = hash }, text);
+}
+
+const blame_lines = 2000;
+
+fn blame(context: Context) !void {
+    const arena = context.arena;
+    const words = context.options.paths;
+    if (words.len != 1) context.fail("blame needs one file, see gitte blame --help", .{});
+    var first: u32 = 1;
+    var last: u32 = 0;
+    if (context.options.lines) |range| {
+        var parts = std.mem.splitScalar(u8, range, ',');
+        first = std.fmt.parseInt(u32, parts.next() orelse "", 10) catch context.fail("--lines needs FIRST or FIRST,LAST", .{});
+        last = if (parts.next()) |end| std.fmt.parseInt(u32, end, 10) catch context.fail("--lines needs FIRST or FIRST,LAST", .{}) else first;
+        if (first == 0 or last < first) context.fail("--lines needs FIRST or FIRST,LAST, counted from 1", .{});
+    } else {
+        last = try context.repo.lineCountAt(arena, context.options.revision, words[0]);
+        if (last == 0) context.fail("{s} is not a file with lines here", .{words[0]});
+    }
+    if (last - first >= blame_lines) last = first + blame_lines - 1;
+    const list = try context.repo.blame(arena, context.options.revision, words[0], first, last);
+    if (list.len == 0) context.fail("{s} has no such lines", .{words[0]});
+
+    const Row = struct { line: u32, hash: ?[]const u8, author: []const u8, date: []const u8, subject: []const u8 };
+    const rows = try arena.alloc(Row, list.len);
+    var lines: std.ArrayList(u8) = .empty;
+    for (list, rows) |entry, *row| {
+        const committed = entry.committed();
+        row.* = .{
+            .line = entry.line,
+            .hash = if (committed) entry.hash else null,
+            .author = if (committed) entry.author else "",
+            .date = if (committed) try arena.dupe(u8, &git.dayOf(entry.time)) else "",
+            .subject = if (committed) entry.subject else "not committed yet",
+        };
+        try lines.print(arena, "{d: >5}  {s}  {s}  {s}  {s}\n", .{
+            row.line, if (committed) entry.hash[0..7] else "       ", row.date, row.author, row.subject,
+        });
+    }
+    try context.emit(.{ .file = words[0], .lines = rows }, lines.items);
+}
+
+fn resolve(context: Context) !void {
+    const arena = context.arena;
+    const paths = context.options.paths;
+    if (context.options.mine == context.options.theirs) context.fail("resolve needs --mine or --theirs", .{});
+    if (paths.len == 0) context.fail("resolve needs at least one file, see gitte status", .{});
+    const side: gitte.conflict.Side = if (context.options.mine) .mine else .theirs;
+    for (paths) |path| {
+        const outcome = try context.repo.resolveConflict(arena, path, side);
+        if (!outcome.ok) {
+            _ = context.tell(.reload);
+            context.fail("{s}: {s}", .{ path, outcome.text });
+        }
+    }
+    _ = context.tell(.reload);
+    const left = (try context.repo.mergeState(arena)).conflicts;
+    const text = try std.fmt.allocPrint(arena, "kept {s} lines in: {s}\n{d} {s} still in conflict\n", .{
+        if (side == .mine) "my" else "their", try std.mem.join(arena, ", ", paths), left.len, if (left.len == 1) "file is" else "files are",
+    });
+    try context.emit(.{ .ok = true, .resolved = paths, .side = @tagName(side), .conflicts = left }, text);
 }
 
 fn search(context: Context, query: []const u8) ![]git.Commit {
