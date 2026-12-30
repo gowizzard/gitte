@@ -830,16 +830,16 @@ pub const Repo = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         if (target) |revision| {
             if (isRange(revision)) {
-                try argv.appendSlice(arena, &.{ "git", "diff", "--no-color", "--no-ext-diff", "--patch", "--end-of-options", revision, "--" });
+                try argv.appendSlice(arena, &.{ "git", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--patch", "--end-of-options", revision, "--" });
             } else {
                 try argv.appendSlice(arena, &.{
-                    "git",       "show",                       "--no-color",       "--no-ext-diff", "--patch",
+                    "git",       "show",                       "--no-color",       "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--patch",
                     "--format=", "--diff-merges=first-parent", "--end-of-options", revision,        "--",
                 });
             }
         } else {
             try argv.appendSlice(arena, &.{
-                "git", "diff", "--no-color", "--no-ext-diff", "--patch", "--no-renames", try self.base(arena), "--",
+                "git", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--patch", "--no-renames", try self.base(arena), "--",
             });
         }
         for (only) |path| try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path}));
@@ -855,7 +855,7 @@ pub const Repo = struct {
         while (paths.next()) |path| {
             if (only.len > 0 and !matchesAny(path, only)) continue;
             const added = try self.readAllowing(arena, &.{
-                "git", "diff", "--no-color", "--no-ext-diff", "--no-index", "--patch", "--", "/dev/null", path,
+                "git", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--no-index", "--patch", "--", "/dev/null", path,
             }, 1);
             try out.appendSlice(arena, added);
         }

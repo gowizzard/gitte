@@ -309,17 +309,19 @@ fn help(command: Command) []const u8 {
         \\Print the comments a person left on lines of a diff in gitte, each with
         \\its file, line number and the line itself. side is "new" for a line of
         \\the new version and "old" for a removed line. revision is empty for the
-        \\uncommitted changes. clear removes all comments once they are dealt
-        \\with.
+        \\uncommitted changes. Every comment has an id. clear with ids removes
+        \\only those comments, so that one written or changed in the meantime
+        \\stays; clear without ids removes all of them.
         \\
         \\Examples:
         \\  gitte review
         \\  gitte review --json
+        \\  gitte review clear 3f9a1c0b72de 0a41d2c9e7b3
         \\  gitte review clear
         \\
         \\Usage:
         \\  gitte review [options]
-        \\  gitte review clear [options]
+        \\  gitte review clear [ID...] [options]
         \\
         \\Options:
         \\
@@ -638,18 +640,33 @@ fn reviewCommand(context: Context) !void {
     const arena = context.arena;
     const words = context.options.paths;
     const git_dir = try context.repo.gitDir(arena);
-    const clearing = words.len == 1 and std.mem.eql(u8, words[0], "clear");
+    const clearing = words.len >= 1 and std.mem.eql(u8, words[0], "clear");
     const comments = review.load(arena, context.io, git_dir) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.Unreadable => if (clearing) &.{} else context.fail("the comments could not be read, the file is damaged or too large: {s}", .{try review.path(arena, git_dir)}),
     };
     if (clearing) {
-        review.save(arena, context.io, git_dir, &.{}) catch context.fail("the comments could not be removed", .{});
-        const text = try std.fmt.allocPrint(arena, "cleared {d} {s}\n", .{ comments.len, if (comments.len == 1) "comment" else "comments" });
-        return context.emit(.{ .ok = true, .cleared = comments.len }, text);
+        const kept: []const review.Comment = if (words.len == 1) &.{} else try review.without(arena, comments, words[1..]);
+        review.save(arena, context.io, git_dir, kept) catch context.fail("the comments could not be removed", .{});
+        const cleared = comments.len - kept.len;
+        const text = try std.fmt.allocPrint(arena, "cleared {d} {s}, {d} left\n", .{ cleared, if (cleared == 1) "comment" else "comments", kept.len });
+        return context.emit(.{ .ok = true, .cleared = cleared, .left = kept.len }, text);
     }
     if (words.len != 0) context.fail("see gitte review --help", .{});
-    try context.emit(.{ .comments = comments }, if (comments.len == 0) "no comments\n" else try review.describe(arena, comments));
+    const Listed = struct { id: []const u8, revision: []const u8, file: []const u8, line: u32, side: review.Side, code: []const u8, text: []const u8 };
+    const listed = try arena.alloc(Listed, comments.len);
+    for (comments, listed) |comment, *entry| {
+        entry.* = .{
+            .id = try arena.dupe(u8, &review.id(comment)),
+            .revision = comment.revision,
+            .file = comment.file,
+            .line = comment.line,
+            .side = comment.side,
+            .code = comment.code,
+            .text = comment.text,
+        };
+    }
+    try context.emit(.{ .comments = listed }, if (comments.len == 0) "no comments\n" else try review.describeWith(arena, comments, true));
 }
 
 fn remote(context: Context) !void {

@@ -90,8 +90,8 @@ There are two ways, and the reply is the default.
 The person can comment on single lines in the diff that `gitte show` opens. This is how they tell you what to change.
 
 1. When the person wants to review your changes line by line, open them with `gitte show` and say that they can comment on lines.
-2. When they are done, read `gitte review --json`. Every comment has `file`, `line`, `side` (`new` for a line of the new version, `old` for a removed line), `code` with the text of that line, `text` with what the person wrote, and `revision` (empty for the uncommitted changes).
-3. Make the changes, then run `gitte review clear --json` so that handled comments do not come up again.
+2. When they are done, read `gitte review --json`. Every comment has `file`, `line`, `side` (`new` for a line of the new version, `old` for a removed line), `code` with the text of that line, `text` with what the person wrote, `revision` (empty for the uncommitted changes) and an `id`.
+3. Make the changes, then run `gitte review clear ID... --json` with the ids of the comments you handled, so that they do not come up again. Always pass the ids: without them every comment is removed, also one the person wrote or changed after you read the list.
 
 Also read `gitte review --json` when the person says they left comments or notes in gitte.
 

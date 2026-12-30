@@ -101,7 +101,7 @@ const Builder = struct {
             file.status = .deleted;
         } else if (std.mem.cutPrefix(u8, line, "rename to ")) |path| {
             file.status = .renamed;
-            file.path = path;
+            file.path = try unquote(self.arena, path);
         } else if (std.mem.startsWith(u8, line, "Binary files")) {
             try self.lines.append(self.arena, .{ .kind = .note, .text = "Binary file, no text to compare." });
         } else if (!isHidden(line)) {
@@ -116,7 +116,7 @@ pub fn parse(arena: Allocator, bytes: []const u8) Allocator.Error!Diff {
     while (it.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (std.mem.cutPrefix(u8, line, "diff --git ")) |rest| {
-            try builder.begin(filePath(rest));
+            try builder.begin(try filePath(arena, rest));
         } else {
             try builder.add(line);
         }
@@ -156,9 +156,81 @@ fn isHidden(line: []const u8) bool {
     return false;
 }
 
-fn filePath(rest: []const u8) []const u8 {
+fn filePath(arena: Allocator, rest: []const u8) Allocator.Error![]const u8 {
+    if (rest.len > 0 and rest[0] == '"') {
+        const end = quoteEnd(rest) orelse return rest;
+        const name = try unquote(arena, rest[0 .. end + 1]);
+        return std.mem.cutPrefix(u8, name, "a/") orelse name;
+    }
+    if (rest.len >= 5 and (rest.len - 5) % 2 == 0) {
+        const len = (rest.len - 5) / 2;
+        const same = std.mem.startsWith(u8, rest, "a/") and
+            std.mem.eql(u8, rest[2 + len ..][0..3], " b/") and
+            std.mem.eql(u8, rest[2..][0..len], rest[5 + len ..]);
+        if (same) return rest[2..][0..len];
+    }
     if (std.mem.findLast(u8, rest, " b/")) |index| return rest[index + 3 ..];
+    if (std.mem.findLast(u8, rest, " \"b/")) |index| {
+        const name = try unquote(arena, rest[index + 1 ..]);
+        return std.mem.cutPrefix(u8, name, "b/") orelse name;
+    }
     return rest;
+}
+
+fn quoteEnd(text: []const u8) ?usize {
+    var index: usize = 1;
+    while (index < text.len) : (index += 1) {
+        if (text[index] == '\\') index += 1 else if (text[index] == '"') return index;
+    }
+    return null;
+}
+
+pub fn unquote(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    if (text.len < 2 or text[0] != '"' or text[text.len - 1] != '"') return text;
+    const inner = text[1 .. text.len - 1];
+    var out: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < inner.len) : (index += 1) {
+        if (inner[index] != '\\' or index + 1 >= inner.len) {
+            try out.append(arena, inner[index]);
+            continue;
+        }
+        index += 1;
+        const char = inner[index];
+        if (char >= '0' and char <= '7') {
+            var value: u32 = 0;
+            var digits: usize = 0;
+            while (digits < 3 and index < inner.len and inner[index] >= '0' and inner[index] <= '7') : (digits += 1) {
+                value = value * 8 + (inner[index] - '0');
+                index += 1;
+            }
+            index -= 1;
+            try out.append(arena, @truncate(value));
+            continue;
+        }
+        try out.append(arena, switch (char) {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            'a' => 0x07,
+            'b' => 0x08,
+            'f' => 0x0c,
+            'v' => 0x0b,
+            else => char,
+        });
+    }
+    return out.toOwnedSlice(arena);
+}
+
+test "file names come out as git means them" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("x b/README.md", try filePath(arena, "a/x b/README.md b/x b/README.md"));
+    try std.testing.expectEqualStrings("README.md", try filePath(arena, "a/README.md b/README.md"));
+    try std.testing.expectEqualStrings("caf\xc3\xa9.txt", try filePath(arena, "\"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\""));
+    try std.testing.expectEqualStrings("a\"b\tc", try unquote(arena, "\"a\\\"b\\tc\""));
+    try std.testing.expectEqualStrings("new.txt", try filePath(arena, "a/old.txt b/new.txt"));
 }
 
 fn expandTabs(arena: Allocator, line: []const u8) Allocator.Error![]const u8 {

@@ -19,6 +19,33 @@ pub const Comment = struct {
     }
 };
 
+pub const id_len = 12;
+
+pub fn id(comment: Comment) [id_len]u8 {
+    var hasher = std.hash.Wyhash.init(0);
+    for ([_][]const u8{ comment.revision, comment.file, comment.code, comment.text }) |part| {
+        hasher.update(part);
+        hasher.update("\x00");
+    }
+    hasher.update(std.mem.asBytes(&comment.line));
+    hasher.update(if (comment.side == .old) "o" else "n");
+    var out: [id_len]u8 = undefined;
+    _ = std.fmt.bufPrint(&out, "{x:0>12}", .{hasher.final() & 0xffff_ffff_ffff}) catch unreachable;
+    return out;
+}
+
+pub fn without(arena: Allocator, comments: []const Comment, ids: []const []const u8) Allocator.Error![]const Comment {
+    var list: std.ArrayList(Comment) = .empty;
+    outer: for (comments) |comment| {
+        const own = id(comment);
+        for (ids) |given| {
+            if (std.mem.eql(u8, given, &own)) continue :outer;
+        }
+        try list.append(arena, comment);
+    }
+    return list.items;
+}
+
 pub fn path(arena: Allocator, git_dir: []const u8) Allocator.Error![]const u8 {
     return std.fs.path.join(arena, &.{ git_dir, "gitte", "review.jsonl" });
 }
@@ -89,12 +116,17 @@ pub fn count(comments: []const Comment, revision: []const u8) usize {
 }
 
 pub fn describe(arena: Allocator, comments: []const Comment) Allocator.Error![]const u8 {
+    return describeWith(arena, comments, false);
+}
+
+pub fn describeWith(arena: Allocator, comments: []const Comment, ids: bool) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (comments, 0..) |comment, index| {
         if (index > 0) try out.append(arena, '\n');
         try out.print(arena, "{s}:{d}", .{ comment.file, comment.line });
         if (comment.side == .old) try out.appendSlice(arena, " (removed line)");
         if (comment.revision.len > 0) try out.print(arena, " in {s}", .{comment.revision[0..@min(comment.revision.len, 12)]});
+        if (ids) try out.print(arena, "  [{s}]", .{id(comment)});
         try out.append(arena, '\n');
         const code = std.mem.trim(u8, comment.code, " \t");
         if (code.len > 0) try out.print(arena, "  > {s}\n", .{code});
@@ -182,4 +214,16 @@ test "describe prints the place, the line and the comment" {
         "src/cart.ts:12\n  > const total = sum;\n  round to cents\n",
         try describe(arena_state.allocator(), &list),
     );
+}
+
+test "a comment is removed by its id and a changed comment keeps away from it" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const read: Comment = .{ .file = "a.txt", .line = 1, .text = "first" };
+    const later: Comment = .{ .file = "a.txt", .line = 2, .text = "second" };
+    const changed: Comment = .{ .file = "a.txt", .line = 1, .text = "first, and more" };
+    const seen = id(read);
+    try std.testing.expectEqual(@as(usize, 1), (try without(arena, &.{ read, later }, &.{&seen})).len);
+    try std.testing.expectEqual(@as(usize, 2), (try without(arena, &.{ changed, later }, &.{&seen})).len);
 }
