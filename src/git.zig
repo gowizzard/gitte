@@ -113,6 +113,32 @@ pub const Repo = struct {
         return self.act(arena, &.{ "git", "commit", "-m", message });
     }
 
+    pub fn mergedPaths(self: Repo, arena: Allocator) Error![]const []const u8 {
+        const out = self.read(arena, &.{ "git", "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", "--" }) catch return &.{};
+        var paths: std.ArrayList([]const u8) = .empty;
+        var names = std.mem.tokenizeScalar(u8, out, 0);
+        while (names.next()) |name| try paths.append(arena, name);
+        return paths.items;
+    }
+
+    pub fn commitMerge(self: Repo, arena: Allocator, message: []const u8, left_out: []const []const u8) Error!Outcome {
+        const merged = try self.mergedPaths(arena);
+        const all = try self.changes(arena);
+        var paths: std.ArrayList([]const u8) = .empty;
+        for (all.files) |file| {
+            const kept_out = for (left_out) |path| {
+                if (std.mem.eql(u8, path, file.path)) break true;
+            } else false;
+            const brought = for (merged) |path| {
+                if (std.mem.eql(u8, path, file.path)) break true;
+            } else false;
+            if (!kept_out or brought) try paths.append(arena, file.path);
+        }
+        const staged = try self.stage(arena, paths.items);
+        if (staged.failed) |outcome| return outcome;
+        return self.act(arena, &.{ "git", "commit", "-m", message });
+    }
+
     fn stage(self: Repo, arena: Allocator, paths: []const []const u8) Error!Staged {
         var specs: std.ArrayList([]const u8) = .empty;
         var add: std.ArrayList([]const u8) = .empty;

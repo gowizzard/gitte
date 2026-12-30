@@ -292,6 +292,7 @@ pub const App = struct {
     side_rows: []const ?usize = &.{},
     file_selected: usize = 0,
     skipped: std.ArrayList([]u8) = .empty,
+    skipped_present: usize = 0,
     input: ?Input = null,
     merge: git.Merge = .{},
     preferred_buf: [256]u8 = undefined,
@@ -682,7 +683,7 @@ pub const App = struct {
 
         const history = try git.withStashes(arena, loaded.commits, loaded.stashes);
         self.commits = try self.withChanges(arena, history);
-        try self.dropStaleSkips(arena);
+        try self.syncSkips(arena);
         const nodes = try arena.alloc(graph.Node, self.commits.len);
         for (self.commits, nodes) |commit, *node| {
             node.* = .{ .hash = commit.hash, .parents = commit.parents };
@@ -1094,26 +1095,31 @@ pub const App = struct {
         for (self.skipped.items, 0..) |skipped, slot| {
             if (!std.mem.eql(u8, skipped, path)) continue;
             self.gpa.free(self.skipped.swapRemove(slot));
+            self.skipped_present -|= 1;
             return;
         }
         const copy = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(copy);
         try self.skipped.append(self.gpa, copy);
+        self.skipped_present += 1;
     }
 
-    fn dropStaleSkips(self: *App, arena: Allocator) !void {
+    fn syncSkips(self: *App, arena: Allocator) !void {
+        self.skipped_present = 0;
         if (self.skipped.items.len == 0) return;
-        const changes = self.loaded_changes orelse try self.repo.changes(arena);
-        var slot: usize = 0;
-        while (slot < self.skipped.items.len) {
-            const present = for (changes.files) |file| {
-                if (std.mem.eql(u8, file.path, self.skipped.items[slot])) break true;
-            } else false;
-            if (present) {
-                slot += 1;
-            } else {
-                self.gpa.free(self.skipped.swapRemove(slot));
+        if (self.merge.active) {
+            const merged = try self.repo.mergedPaths(arena);
+            var slot: usize = 0;
+            while (slot < self.skipped.items.len) {
+                const brought = for (merged) |path| {
+                    if (std.mem.eql(u8, path, self.skipped.items[slot])) break true;
+                } else false;
+                if (brought) self.gpa.free(self.skipped.swapRemove(slot)) else slot += 1;
             }
+        }
+        const changes = self.loaded_changes orelse try self.repo.changes(arena);
+        for (changes.files) |file| {
+            if (self.isSkipped(file.path)) self.skipped_present += 1;
         }
     }
 
@@ -1490,7 +1496,7 @@ pub const App = struct {
                     self.input = input;
                     return;
                 }
-                if (self.skipped.items.len >= current.status.changes) {
+                if (self.skipped_present >= current.status.changes) {
                     return self.setMessage("every file is left out, include one first", .{});
                 }
                 self.input = .{};
@@ -1538,7 +1544,7 @@ pub const App = struct {
                         var paths: ?[]const []const u8 = null;
                         if (!self.hasChanges()) {
                             paths = &.{};
-                        } else if (self.skipped.items.len > 0) {
+                        } else if (self.skipped_present > 0) {
                             const changes = try self.repo.changes(arena);
                             var list: std.ArrayList([]const u8) = .empty;
                             for (changes.files) |file| {
@@ -1551,6 +1557,7 @@ pub const App = struct {
                             self.input = null;
                             for (self.skipped.items) |path| self.gpa.free(path);
                             self.skipped.clearRetainingCapacity();
+                            self.skipped_present = 0;
                         }
                         return self.finish(outcome, "last commit changed");
                     },
@@ -1690,8 +1697,12 @@ pub const App = struct {
                 self.busy("committing…");
                 const arena = self.frame_arena.allocator();
                 var outcome: git.Outcome = undefined;
-                if (self.skipped.items.len == 0 or self.merge.active) {
+                if (self.skipped_present == 0) {
                     outcome = try self.repo.commitAll(arena, text);
+                } else if (self.merge.active) {
+                    const left_out = try arena.alloc([]const u8, self.skipped.items.len);
+                    for (self.skipped.items, left_out) |path, *slot| slot.* = path;
+                    outcome = try self.repo.commitMerge(arena, text, left_out);
                 } else {
                     const changes = try self.repo.changes(arena);
                     var paths: std.ArrayList([]const u8) = .empty;
@@ -1705,6 +1716,7 @@ pub const App = struct {
                     self.input = null;
                     for (self.skipped.items) |path| self.gpa.free(path);
                     self.skipped.clearRetainingCapacity();
+                    self.skipped_present = 0;
                 }
                 try self.finish(outcome, "committed");
             },
@@ -2106,7 +2118,7 @@ pub const App = struct {
         const current = self.currentWorktree();
         const branch: []const u8 = if (current) |wt| wt.branch orelse "this commit" else "this folder";
         const count: u32 = if (current) |wt| wt.status.changes else 0;
-        const left_out: u32 = if (self.merge.active) 0 else @intCast(@min(self.skipped.items.len, count));
+        const left_out: u32 = @intCast(@min(self.skipped_present, count));
 
         const body: []const u8 = switch (input.kind) {
             .commit, .branch, .amend, .stash, .search, .worktree, .comment, .request => input.text(),
@@ -3097,7 +3109,7 @@ pub const App = struct {
             deleted += file.deleted orelse 0;
         }
         const noun: []const u8 = if (details.files.len == 1) "file" else "files";
-        const left_out = if (self.picking()) @min(self.skipped.items.len, details.files.len) else 0;
+        const left_out = if (self.onChanges()) @min(self.skipped_present, details.files.len) else 0;
         const summary = if (left_out > 0)
             std.fmt.allocPrint(arena, "{d} of {d} {s}", .{ details.files.len - left_out, details.files.len, noun }) catch return
         else
@@ -3131,7 +3143,7 @@ pub const App = struct {
             const selected = active and index == self.file_selected;
             const bg: Color = if (selected) self.theme.selection(true) else .default;
             if (selected) ui.fillRow(win, y, .{ .bg = bg });
-            const skipped = pick and self.isSkipped(file.path);
+            const skipped = (pick or (self.onChanges() and self.merge.active)) and self.isSkipped(file.path);
             if (self.onChanges() and self.hasConflict(file.path)) {
                 _ = put(win, 1, y, width, "!", .{ .fg = self.theme.negative(), .bold = true, .bg = bg });
             } else if (!pick) {
@@ -3322,7 +3334,7 @@ pub const App = struct {
             deleted += file.deleted orelse 0;
         }
         const noun: []const u8 = if (details.files.len == 1) "FILE" else "FILES";
-        const left_out = if (self.onChanges()) @min(self.skipped.items.len, details.files.len) else 0;
+        const left_out = if (self.onChanges()) @min(self.skipped_present, details.files.len) else 0;
         const title = if (left_out > 0)
             std.fmt.allocPrint(arena, "{d} OF {d} {s}", .{ details.files.len - left_out, details.files.len, noun }) catch return
         else
@@ -3353,7 +3365,7 @@ pub const App = struct {
             const selected = active and index == self.file_selected;
             const bg: Color = if (selected) self.theme.selection(true) else .default;
             if (selected) win.child(.{ .x_off = 1, .y_off = y, .height = 1 }).fill(.{ .style = .{ .bg = bg } });
-            const skipped = pick and self.isSkipped(file.path);
+            const skipped = (pick or (self.onChanges() and self.merge.active)) and self.isSkipped(file.path);
             if (marked and self.hasConflict(file.path)) {
                 _ = put(win, x, y, 2, "!", .{ .fg = self.theme.negative(), .bg = bg, .bold = true });
             } else if (marked) {
