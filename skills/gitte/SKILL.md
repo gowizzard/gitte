@@ -56,7 +56,8 @@ Start with `gitte status --json`. It answers most questions in one call.
 | `gitte switch -c BRANCH [START] --json` | Create a branch and switch to it |
 | `gitte merge BRANCH --json` | Merge a branch into the current one |
 | `gitte stash [-m NAME] --json` | Set all changes aside, including new files |
-| `gitte stash apply [INDEX] --json` | Bring a stash back and remove it |
+| `gitte stash list --json` | Every stash with its index, hash and name |
+| `gitte stash apply [INDEX\|HASH] --json` | Bring a stash back and remove it; name it by the hash from the list when there is more than one |
 | `gitte abort --json` | Abort a merge that stopped at conflicts |
 | `gitte revert REVISION --json` | Undo a commit with a new commit; fails and changes nothing when later commits touched the same lines |
 | `gitte worktree add BRANCH [PATH] --json` | Open a branch in a second folder next to the repository; the result has its `path` |

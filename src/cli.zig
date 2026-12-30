@@ -245,19 +245,24 @@ fn help(command: Command) []const u8 {
         ++ global_options,
         .stash =>
         \\Set all uncommitted changes aside, including new files, or bring a
-        \\stash back. INDEX counts from 0, the newest stash, as gitte status and
-        \\the graph show them. apply removes the stash once it is back.
+        \\stash back. list prints every stash with its index, hash and name.
+        \\INDEX counts from 0, the newest stash, in the order of that list; the
+        \\graph orders stashes by their commit instead. A hash of at least seven
+        \\characters names a stash as well and stays valid when the list
+        \\changes. apply removes the stash once it is back.
         \\
         \\Examples:
         \\  gitte stash
         \\  gitte stash -m "half-done search"
+        \\  gitte stash list
         \\  gitte stash apply
-        \\  gitte stash drop 1
+        \\  gitte stash drop 4f1c2ab
         \\
         \\Usage:
         \\  gitte stash [-m NAME] [options]
-        \\  gitte stash apply [INDEX] [options]
-        \\  gitte stash drop INDEX [options]
+        \\  gitte stash list [options]
+        \\  gitte stash apply [INDEX|HASH] [options]
+        \\  gitte stash drop INDEX|HASH [options]
         \\
         \\Options:
         \\  -m, --message NAME  name the stash
@@ -584,6 +589,7 @@ fn status(context: Context) !void {
     if (merge.active) try text.print(arena, "merge    in progress, conflicts left: {d}\n", .{merge.conflicts.len});
     for (merge.conflicts) |path| try text.print(arena, "  conflict  {s}\n", .{path});
     if (stashes.len > 0) try text.print(arena, "stashes  {d}\n", .{stashes.len});
+    for (stashes, 0..) |entry, index| try text.print(arena, "  {d}  {s}  {s}\n", .{ index, entry.short(), entry.subject });
     try text.print(arena, "changes  {d}\n", .{changes.files.len});
     for (changes.files) |file| try appendFile(arena, &text, file.added, file.deleted, file.path);
 
@@ -985,28 +991,48 @@ fn stash(context: Context) !void {
         if (!outcome.ok) context.fail("{s}", .{outcome.text});
         return context.emit(.{ .ok = true, .stashed = true }, "set the changes aside\n");
     }
+    const list = try context.repo.stashes(arena);
+    if (std.mem.eql(u8, words[0], "list") and words.len == 1) {
+        const Listed = struct { index: usize, hash: []const u8, subject: []const u8, age: []const u8 };
+        const listed = try arena.alloc(Listed, list.len);
+        var lines: std.ArrayList(u8) = .empty;
+        for (list, listed, 0..) |entry, *out, index| {
+            out.* = .{ .index = index, .hash = entry.hash, .subject = entry.subject, .age = entry.age };
+            try lines.print(arena, "{d}  {s}  {s}  {s}\n", .{ index, entry.short(), entry.age, entry.subject });
+        }
+        return context.emit(.{ .stashes = listed }, if (list.len == 0) "no stashes\n" else lines.items);
+    }
     const apply = std.mem.eql(u8, words[0], "apply");
     const drop = std.mem.eql(u8, words[0], "drop");
     if ((!apply and !drop) or words.len > 2) context.fail("see gitte stash --help", .{});
-    if (drop and words.len != 2) context.fail("drop needs the index of a stash, see gitte status", .{});
-    const index = if (words.len == 2)
-        std.fmt.parseInt(usize, words[1], 10) catch context.fail("{s} is not a stash index", .{words[1]})
-    else
-        0;
-    const list = try context.repo.stashes(arena);
-    if (index >= list.len) context.fail("there is no stash {d}", .{index});
+    if (drop and words.len != 2) context.fail("drop needs the index or the hash of a stash, see gitte stash list", .{});
+    const index = if (words.len == 2) stashIndex(list, words[1]) orelse
+        context.fail("{s} is neither the index nor the hash of one stash, see gitte stash list", .{words[1]}) else 0;
+    if (index >= list.len) context.fail("there is no stash {d}, see gitte stash list", .{index});
     const outcome = if (apply)
         try context.repo.stashPop(arena, list[index].hash)
     else
         try context.repo.stashDrop(arena, list[index].hash);
     _ = context.tell(.reload);
     if (!outcome.ok) context.fail("{s}", .{outcome.text});
-    const text = try std.fmt.allocPrint(arena, "{s} stash {d}: {s}\n", .{
+    const text = try std.fmt.allocPrint(arena, "{s} stash {d} ({s}): {s}\n", .{
         if (apply) "brought back" else "deleted",
         index,
+        list[index].short(),
         list[index].subject,
     });
-    try context.emit(.{ .ok = true, .index = index, .subject = list[index].subject }, text);
+    try context.emit(.{ .ok = true, .index = index, .hash = list[index].hash, .subject = list[index].subject }, text);
+}
+
+fn stashIndex(list: []const git.Commit, word: []const u8) ?usize {
+    if (word.len < 7) return std.fmt.parseInt(usize, word, 10) catch null;
+    var found: ?usize = null;
+    for (list, 0..) |entry, index| {
+        if (!std.mem.startsWith(u8, entry.hash, word)) continue;
+        if (found != null) return null;
+        found = index;
+    }
+    return found;
 }
 
 fn fetch(context: Context) !void {

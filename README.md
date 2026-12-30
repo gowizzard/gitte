@@ -206,7 +206,7 @@ Use `gitte` for Git work: `gitte status --json`, `gitte diff --json`, `gitte com
 | `gitte switch BRANCH` | Switch to a branch, with `-c` create a new one |
 | `gitte merge BRANCH` | Merge a branch into the current one |
 | `gitte delete BRANCH` | Delete a local branch |
-| `gitte stash`, `gitte stash apply [INDEX]`, `gitte stash drop INDEX` | Stash changes, restore them, delete a stash |
+| `gitte stash`, `gitte stash list`, `gitte stash apply [INDEX\|HASH]`, `gitte stash drop INDEX\|HASH` | Stash changes, list the stashes, restore one, delete one |
 | `gitte discard PATH...` | Discard the changes to these files |
 | `gitte abort` | Abort a merge that stopped on conflicts |
 | `gitte revert REVISION` | Undo a commit with a new commit |
