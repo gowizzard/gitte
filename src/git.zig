@@ -233,11 +233,64 @@ pub const Repo = struct {
     }
 
     pub fn pull(self: Repo, arena: Allocator) Error!Outcome {
-        return self.act(arena, &.{ "git", "pull", "--ff-only" });
+        return self.takeUpstream(arena, false);
     }
 
     pub fn pullMerge(self: Repo, arena: Allocator) Error!Outcome {
-        return self.act(arena, &.{ "git", "pull", "--no-rebase", "--no-edit" });
+        return self.takeUpstream(arena, true);
+    }
+
+    fn takeUpstream(self: Repo, arena: Allocator, merge: bool) Error!Outcome {
+        const named = self.read(arena, &.{ "git", "rev-parse", "--abbrev-ref", "@{upstream}" }) catch |err| switch (err) {
+            error.GitFailed => return .{ .ok = false, .text = "nothing to pull yet, push first" },
+            else => |e| return e,
+        };
+        const upstream = std.mem.trim(u8, named, "\r\n ");
+        const current = std.mem.trim(u8, self.read(arena, &.{ "git", "symbolic-ref", "--short", "HEAD" }) catch "", "\r\n ");
+        const remote = try self.setting(arena, try std.fmt.allocPrint(arena, "branch.{s}.remote", .{current})) orelse ".";
+        if (!std.mem.eql(u8, remote, ".")) {
+            const fetched = try self.act(arena, &.{ "git", "fetch", "--no-write-fetch-head", "--quiet", "--end-of-options", remote });
+            if (!fetched.ok) return fetched;
+        }
+        const resolved = self.read(arena, &.{ "git", "rev-parse", "--verify", "--quiet", "@{upstream}^{commit}" }) catch |err| switch (err) {
+            error.GitFailed => return .{ .ok = false, .text = "nothing to pull yet, push first" },
+            else => |e| return e,
+        };
+        const target = std.mem.trim(u8, resolved, "\r\n ");
+        if (try self.ignoredInTheWay(arena, target)) |refusal| return refusal;
+        if (!merge) return self.act(arena, &.{ "git", "merge", "--ff-only", target });
+        const message = try std.fmt.allocPrint(arena, "Merge remote-tracking branch '{s}'", .{upstream});
+        return self.act(arena, &.{ "git", "merge", "--no-edit", "-m", message, target });
+    }
+
+    fn ignoredInTheWay(self: Repo, arena: Allocator, target: []const u8) Error!?Outcome {
+        const range = try std.fmt.allocPrint(arena, "HEAD...{s}", .{target});
+        const added = self.read(arena, &.{
+            "git", "diff", "--name-only", "--diff-filter=A", "--no-renames", "-z", "--end-of-options", range, "--",
+        }) catch return null;
+        return self.refuseIgnored(arena, added);
+    }
+
+    fn refuseIgnored(self: Repo, arena: Allocator, incoming: []const u8) Error!?Outcome {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ "git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--" });
+        const fixed = argv.items.len;
+        var names = std.mem.tokenizeScalar(u8, incoming, 0);
+        while (names.next()) |name| {
+            if (argv.items.len - fixed >= 500) break;
+            const full = try std.fs.path.join(arena, &.{ self.root, name });
+            _ = std.Io.Dir.cwd().statFile(self.io, full, .{ .follow_symlinks = false }) catch continue;
+            try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{name}));
+        }
+        if (argv.items.len == fixed) return null;
+        const listed = self.read(arena, argv.items) catch return null;
+        var ignored = std.mem.tokenizeScalar(u8, listed, 0);
+        const first = ignored.next() orelse return null;
+        return .{ .ok = false, .text = try std.fmt.allocPrint(
+            arena,
+            "{s} is an ignored file here and would be replaced, move it away first",
+            .{first},
+        ) };
     }
 
     pub fn abortMerge(self: Repo, arena: Allocator) Error!Outcome {
@@ -272,8 +325,8 @@ pub const Repo = struct {
         const remote = try std.fmt.allocPrint(arena, "refs/remotes/{s}", .{branch});
         const is_local = try self.act(arena, &.{ "git", "show-ref", "--verify", "--quiet", local });
         const is_remote = try self.act(arena, &.{ "git", "show-ref", "--verify", "--quiet", remote });
-        if (!is_local.ok and is_remote.ok) return self.act(arena, &.{ "git", "switch", "--track", branch });
-        return self.act(arena, &.{ "git", "switch", branch });
+        if (!is_local.ok and is_remote.ok) return self.act(arena, &.{ "git", "switch", "--no-overwrite-ignore", "--track", branch });
+        return self.act(arena, &.{ "git", "switch", "--no-overwrite-ignore", branch });
     }
 
     pub fn createBranch(self: Repo, arena: Allocator, branch: []const u8, start: ?[]const u8) Error!Outcome {
@@ -373,14 +426,16 @@ pub const Repo = struct {
         const local = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{branch});
         const remote = try std.fmt.allocPrint(arena, "refs/remotes/{s}", .{branch});
         const tag = try std.fmt.allocPrint(arena, "refs/tags/{s}", .{branch});
-        if (!try self.has(arena, tag)) return self.act(arena, &.{ "git", "merge", "--no-edit", branch });
         const is_local = try self.has(arena, local);
-        if (!is_local and !try self.has(arena, remote)) return self.act(arena, &.{ "git", "merge", "--no-edit", branch });
+        const exact = (try self.has(arena, tag)) and (is_local or try self.has(arena, remote));
+        const target = if (!exact) branch else if (is_local) local else remote;
+        if (try self.ignoredInTheWay(arena, target)) |refusal| return refusal;
+        if (!exact) return self.act(arena, &.{ "git", "merge", "--no-edit", branch });
         const message = try std.fmt.allocPrint(arena, "Merge {s} '{s}'", .{
             if (is_local) "branch" else "remote-tracking branch",
             branch,
         });
-        return self.act(arena, &.{ "git", "merge", "--no-edit", "-m", message, if (is_local) local else remote });
+        return self.act(arena, &.{ "git", "merge", "--no-edit", "-m", message, target });
     }
 
     pub fn revert(self: Repo, arena: Allocator, revision: []const u8) Error!Outcome {
@@ -391,6 +446,11 @@ pub const Repo = struct {
         if (try self.openOperation(arena)) |name| {
             return .{ .ok = false, .text = try std.fmt.allocPrint(arena, "finish or abort the open {s} first", .{name}) };
         }
+        const before = try std.fmt.allocPrint(arena, "{s}^", .{revision});
+        const removed = self.read(arena, &.{
+            "git", "diff", "--name-only", "--diff-filter=D", "--no-renames", "-z", "--end-of-options", before, revision, "--",
+        }) catch "";
+        if (try self.refuseIgnored(arena, removed)) |refusal| return refusal;
         const outcome = try self.act(arena, &.{ "git", "revert", "--no-edit", "--end-of-options", revision });
         if (outcome.ok) return outcome;
         if (try self.has(arena, "REVERT_HEAD")) _ = try self.act(arena, &.{ "git", "revert", "--abort" });
@@ -1173,6 +1233,9 @@ pub fn explain(output: []const u8) []const u8 {
     }
     if (std.mem.find(u8, output, "not something we can merge") != null) return "there is no branch with that name";
     if (std.mem.find(u8, output, "you have unmerged files") != null) return "finish or abort the merge first";
+    if (std.mem.find(u8, output, "untracked working tree files would be overwritten") != null) {
+        return "a file that git does not track here would be replaced, move it away first";
+    }
     if (std.mem.find(u8, output, "would be overwritten") != null) {
         return "commit or discard your changes first";
     }
