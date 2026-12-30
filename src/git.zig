@@ -91,6 +91,8 @@ pub const no_commit = "that is not a commit in this repository";
 pub const merge_revert = "a merge cannot be undone here, undo its commits one by one";
 pub const nothing_to_undo = "this branch does not contain the changes of that commit, there is nothing to undo";
 pub const folder_exists = "that folder already exists";
+pub const merge_first = "finish or abort the merge first";
+pub const own_folder = "you are in this folder, it cannot be removed";
 
 pub const Outcome = struct {
     ok: bool,
@@ -118,7 +120,7 @@ pub const Repo = struct {
         for (paths) |path| {
             const spec = try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path});
             try specs.append(arena, spec);
-            const known = run(arena, self.io, self.root, &.{ "git", "ls-files", "--cached", "--others", "--", spec }) catch "";
+            const known = self.read(arena, &.{ "git", "ls-files", "--cached", "--others", "--", spec }) catch "";
             if (std.mem.trim(u8, known, "\r\n ").len > 0) try add.append(arena, spec);
         }
         if (add.items.len > 4) {
@@ -148,7 +150,7 @@ pub const Repo = struct {
             const name = try self.setting(arena, key) orelse continue;
             if (!std.mem.eql(u8, name, ".")) return name;
         }
-        const remotes = run(arena, self.io, self.root, &.{ "git", "remote" }) catch |err| switch (err) {
+        const remotes = self.read(arena, &.{ "git", "remote" }) catch |err| switch (err) {
             error.GitFailed => "",
             else => |e| return e,
         };
@@ -156,7 +158,7 @@ pub const Repo = struct {
     }
 
     pub fn push(self: Repo, arena: Allocator, branch: []const u8, upstream: bool) Error!Outcome {
-        const remotes = run(arena, self.io, self.root, &.{ "git", "remote" }) catch |err| switch (err) {
+        const remotes = self.read(arena, &.{ "git", "remote" }) catch |err| switch (err) {
             error.GitFailed => "",
             else => |e| return e,
         };
@@ -182,21 +184,21 @@ pub const Repo = struct {
     }
 
     pub fn mergeState(self: Repo, arena: Allocator) Error!Merge {
-        _ = run(arena, self.io, self.root, &merge_argv) catch |err| switch (err) {
+        _ = self.read(arena, &merge_argv) catch |err| switch (err) {
             error.GitFailed => return .{},
             else => |e| return e,
         };
-        const unmerged = try run(arena, self.io, self.root, &.{
+        const unmerged = try self.read(arena, &.{
             "git", "diff", "--name-only", "--diff-filter=U", "-z",
         });
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(arena, &.{ "git", "grep", "-l", "-z", "--no-color", "-e", "^<<<<<<< ", "--" });
+        try argv.appendSlice(arena, &.{ "git", "grep", "-l", "-z", "--no-color", "-e", "^<<<<<<<<* ", "--" });
         const fixed = argv.items.len;
         var paths = std.mem.tokenizeScalar(u8, unmerged, 0);
-        while (paths.next()) |path| try argv.append(arena, path);
+        while (paths.next()) |path| try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path}));
         if (argv.items.len == fixed) return .{ .active = true };
 
-        const marked = try runAllowing(arena, self.io, self.root, argv.items, 1);
+        const marked = try self.readAllowing(arena, argv.items, 1);
         var conflicts: std.ArrayList([]const u8) = .empty;
         var names = std.mem.tokenizeScalar(u8, marked, 0);
         while (names.next()) |name| try conflicts.append(arena, name);
@@ -226,13 +228,20 @@ pub const Repo = struct {
     }
 
     pub fn fetch(self: Repo, arena: Allocator) Error!Outcome {
-        return self.act(arena, &.{ "git", "fetch", "--all", "--prune", "--quiet" });
+        const prune: []const u8 = if (try self.mirrors(arena)) "--no-prune" else "--prune";
+        return self.act(arena, &.{ "git", "fetch", "--all", prune, "--no-write-fetch-head", "--quiet" });
     }
 
     pub fn fetchQuietly(self: Repo, arena: Allocator) Error!Outcome {
+        if (try self.mirrors(arena)) return .{ .ok = true, .text = "" };
         return self.act(arena, &.{
-            "git", "-c", "core.sshCommand=ssh -o BatchMode=yes", "fetch", "--all", "--prune", "--quiet",
+            "git", "-c", "core.sshCommand=ssh -o BatchMode=yes", "fetch", "--all", "--prune", "--no-write-fetch-head", "--quiet",
         });
+    }
+
+    fn mirrors(self: Repo, arena: Allocator) Error!bool {
+        const out = self.read(arena, &.{ "git", "config", "--get-regexp", "^remote\\..*\\.fetch$" }) catch return false;
+        return writesOutsideRemotes(out);
     }
 
     pub fn isPushed(self: Repo, arena: Allocator) Error!bool {
@@ -258,7 +267,7 @@ pub const Repo = struct {
         }
         if (message) |text| {
             try commit.appendSlice(arena, &.{ "-m", text });
-            const body = std.mem.trim(u8, run(arena, self.io, self.root, &.{ "git", "log", "-1", "--format=%b" }) catch "", "\r\n ");
+            const body = std.mem.trim(u8, self.read(arena, &.{ "git", "log", "-1", "--format=%b" }) catch "", "\r\n ");
             if (body.len > 0) try commit.appendSlice(arena, &.{ "-m", body });
         } else {
             try commit.append(arena, "--no-edit");
@@ -269,12 +278,13 @@ pub const Repo = struct {
     }
 
     pub fn stashPush(self: Repo, arena: Allocator, name: []const u8) Error!Outcome {
+        if (try self.has(arena, "MERGE_HEAD")) return .{ .ok = false, .text = merge_first };
         if (name.len == 0) return self.act(arena, &.{ "git", "stash", "push", "--include-untracked" });
         return self.act(arena, &.{ "git", "stash", "push", "--include-untracked", "-m", name });
     }
 
     fn stashRef(self: Repo, arena: Allocator, hash: []const u8) Error!?[]const u8 {
-        const out = run(arena, self.io, self.root, &.{ "git", "stash", "list", "--format=%H" }) catch |err| switch (err) {
+        const out = self.read(arena, &.{ "git", "stash", "list", "--format=%H" }) catch |err| switch (err) {
             error.GitFailed => return null,
             else => |e| return e,
         };
@@ -298,7 +308,17 @@ pub const Repo = struct {
 
     pub fn mergeBranch(self: Repo, arena: Allocator, branch: []const u8) Error!Outcome {
         if (branch.len == 0 or branch[0] == '-') return .{ .ok = false, .text = invalid_name };
-        return self.act(arena, &.{ "git", "merge", "--no-edit", branch });
+        const local = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{branch});
+        const remote = try std.fmt.allocPrint(arena, "refs/remotes/{s}", .{branch});
+        const tag = try std.fmt.allocPrint(arena, "refs/tags/{s}", .{branch});
+        if (!try self.has(arena, tag)) return self.act(arena, &.{ "git", "merge", "--no-edit", branch });
+        const is_local = try self.has(arena, local);
+        if (!is_local and !try self.has(arena, remote)) return self.act(arena, &.{ "git", "merge", "--no-edit", branch });
+        const message = try std.fmt.allocPrint(arena, "Merge {s} '{s}'", .{
+            if (is_local) "branch" else "remote-tracking branch",
+            branch,
+        });
+        return self.act(arena, &.{ "git", "merge", "--no-edit", "-m", message, if (is_local) local else remote });
     }
 
     pub fn revert(self: Repo, arena: Allocator, revision: []const u8) Error!Outcome {
@@ -306,9 +326,12 @@ pub const Repo = struct {
         const second = try std.fmt.allocPrint(arena, "{s}^2", .{revision});
         const merged = try self.act(arena, &.{ "git", "rev-parse", "--verify", "--quiet", second });
         if (merged.ok) return .{ .ok = false, .text = merge_revert };
-        const outcome = try self.act(arena, &.{ "git", "revert", "--no-edit", revision });
+        if (try self.openOperation(arena)) |name| {
+            return .{ .ok = false, .text = try std.fmt.allocPrint(arena, "finish or abort the open {s} first", .{name}) };
+        }
+        const outcome = try self.act(arena, &.{ "git", "revert", "--no-edit", "--end-of-options", revision });
         if (outcome.ok) return outcome;
-        _ = try self.act(arena, &.{ "git", "revert", "--abort" });
+        if (try self.has(arena, "REVERT_HEAD")) _ = try self.act(arena, &.{ "git", "revert", "--abort" });
         if (std.mem.eql(u8, outcome.text, "nothing to commit")) return .{ .ok = false, .text = nothing_to_undo };
         return outcome;
     }
@@ -346,7 +369,7 @@ pub const Repo = struct {
     pub fn mainBranch(self: Repo, arena: Allocator, remote: []const u8) Error!?[]const u8 {
         const ref = try std.fmt.allocPrint(arena, "refs/remotes/{s}/HEAD", .{remote});
         if (self.remote_heads) |list| return remoteHead(list, ref, remote);
-        const out = run(arena, self.io, self.root, &.{ "git", "symbolic-ref", "--quiet", "--short", ref }) catch |err| switch (err) {
+        const out = self.read(arena, &.{ "git", "symbolic-ref", "--quiet", "--short", ref }) catch |err| switch (err) {
             error.GitFailed => return null,
             else => |e| return e,
         };
@@ -354,7 +377,7 @@ pub const Repo = struct {
     }
 
     pub fn lastSubject(self: Repo, arena: Allocator) Error![]const u8 {
-        const out = run(arena, self.io, self.root, &.{ "git", "log", "-1", "--format=%s" }) catch |err| switch (err) {
+        const out = self.read(arena, &.{ "git", "log", "-1", "--format=%s" }) catch |err| switch (err) {
             error.GitFailed => return "",
             else => |e| return e,
         };
@@ -363,7 +386,7 @@ pub const Repo = struct {
 
     pub fn setting(self: Repo, arena: Allocator, key: []const u8) Error!?[]const u8 {
         if (self.config) |list| return configValue(list, key);
-        const out = run(arena, self.io, self.root, &.{ "git", "config", "--get", key }) catch |err| switch (err) {
+        const out = self.read(arena, &.{ "git", "config", "--get", key }) catch |err| switch (err) {
             error.GitFailed => return null,
             else => |e| return e,
         };
@@ -381,7 +404,17 @@ pub const Repo = struct {
 
     pub fn removeWorktree(self: Repo, arena: Allocator, path: []const u8) Error!Outcome {
         if (path.len == 0 or path[0] == '-') return .{ .ok = false, .text = "that is not a worktree" };
-        return self.act(arena, &.{ "git", "worktree", "remove", path });
+        const cwd = std.Io.Dir.cwd();
+        const target = cwd.realPathFileAlloc(self.io, path, arena) catch return .{ .ok = false, .text = "there is no worktree at that folder" };
+        const own = cwd.realPathFileAlloc(self.io, self.root, arena) catch return .{ .ok = false, .text = own_folder };
+        for (try self.worktrees(arena)) |entry| {
+            const listed = cwd.realPathFileAlloc(self.io, entry.path, arena) catch continue;
+            if (!std.mem.eql(u8, listed, target)) continue;
+            const inside = std.mem.startsWith(u8, own, listed) and (own.len == listed.len or own[listed.len] == '/');
+            if (inside) return .{ .ok = false, .text = own_folder };
+            return self.act(arena, &.{ "git", "-c", "status.showUntrackedFiles=normal", "worktree", "remove", entry.path });
+        }
+        return .{ .ok = false, .text = "there is no worktree at that folder" };
     }
 
     pub fn deleteBranch(self: Repo, arena: Allocator, branch: []const u8) Error!Outcome {
@@ -390,13 +423,74 @@ pub const Repo = struct {
     }
 
     pub fn discard(self: Repo, arena: Allocator, path: []const u8) Error!Outcome {
+        if (try self.has(arena, "MERGE_HEAD")) return .{ .ok = false, .text = merge_first };
         const spec = try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path});
+        const entry = self.read(arena, &.{ "git", "ls-files", "--stage", "-z", "--", spec }) catch "";
+        const committed = self.read(arena, &.{ "git", "ls-tree", "-z", "HEAD", "--", path }) catch "";
+        if (std.mem.startsWith(u8, entry, "160000 ") or std.mem.startsWith(u8, committed, "160000 ")) {
+            return .{ .ok = false, .text = "that is a submodule, gitte leaves it alone" };
+        }
+        if (self.blocked(arena, path)) {
+            return .{ .ok = false, .text = "a file and a folder swapped places there, discarding would delete other files; sort it out by hand" };
+        }
         if (try self.inHead(arena, path)) {
             return self.act(arena, &.{ "git", "restore", "--source=HEAD", "--staged", "--worktree", "--", spec });
         }
         const unstaged = try self.act(arena, &.{ "git", "rm", "--cached", "--force", "--quiet", "--ignore-unmatch", "--", spec });
         if (!unstaged.ok) return unstaged;
         return self.act(arena, &.{ "git", "clean", "--force", "--quiet", "--", spec });
+    }
+
+    fn read(self: Repo, arena: Allocator, argv: []const []const u8) Error![]u8 {
+        return runWith(arena, self.io, self.root, self.env, argv, 0);
+    }
+
+    fn readAllowing(self: Repo, arena: Allocator, argv: []const []const u8, max_code: u8) Error![]u8 {
+        return runWith(arena, self.io, self.root, self.env, argv, max_code);
+    }
+
+    fn has(self: Repo, arena: Allocator, ref: []const u8) Error!bool {
+        return (try self.act(arena, &.{ "git", "show-ref", "--verify", "--quiet", ref })).ok;
+    }
+
+    pub fn openOperation(self: Repo, arena: Allocator) Error!?[]const u8 {
+        if (try self.has(arena, "MERGE_HEAD")) return "merge";
+        if (try self.has(arena, "REVERT_HEAD")) return "revert";
+        if (try self.has(arena, "CHERRY_PICK_HEAD")) return "cherry-pick";
+        const folders = [_]struct { []const u8, []const u8 }{
+            .{ "sequencer", "revert or cherry-pick" },
+            .{ "rebase-merge", "rebase" },
+            .{ "rebase-apply", "rebase" },
+        };
+        for (folders) |folder| {
+            const out = self.read(arena, &.{ "git", "rev-parse", "--path-format=absolute", "--git-path", folder[0] }) catch continue;
+            const path = std.mem.trim(u8, out, "\r\n");
+            if (path.len == 0) continue;
+            if (std.Io.Dir.cwd().access(self.io, path, .{})) return folder[1] else |_| {}
+        }
+        return null;
+    }
+
+    fn blocked(self: Repo, arena: Allocator, path: []const u8) bool {
+        var parts = std.mem.splitScalar(u8, path, '/');
+        var walked: std.ArrayList(u8) = .empty;
+        walked.appendSlice(arena, self.root) catch return true;
+        while (parts.next()) |part| {
+            walked.append(arena, '/') catch return true;
+            walked.appendSlice(arena, part) catch return true;
+            const last = parts.peek() == null;
+            const stat = std.Io.Dir.cwd().statFile(self.io, walked.items, .{ .follow_symlinks = false }) catch return false;
+            if (last) {
+                if (stat.kind != .directory) return false;
+                var dir = std.Io.Dir.cwd().openDir(self.io, walked.items, .{ .iterate = true }) catch return true;
+                defer dir.close(self.io);
+                var entries = dir.iterate();
+                const first = entries.next(self.io) catch return true;
+                return first != null;
+            }
+            if (stat.kind != .directory) return true;
+        }
+        return false;
     }
 
     fn act(self: Repo, arena: Allocator, argv: []const []const u8) Error!Outcome {
@@ -426,7 +520,7 @@ pub const Repo = struct {
     pub fn log(self: Repo, arena: Allocator, limit: u32) Error![]Commit {
         var limit_buf: [16]u8 = undefined;
         const limit_arg = std.fmt.bufPrint(&limit_buf, "{d}", .{limit}) catch unreachable;
-        const out = run(arena, self.io, self.root, &.{
+        const out = self.read(arena, &.{
             "git", "log",     "--exclude=refs/stash", "--all", "--date-order", "--decorate=full",
             "-n",  limit_arg, log_format,             "HEAD",
         }) catch |err| switch (err) {
@@ -438,14 +532,14 @@ pub const Repo = struct {
 
     pub fn gitDir(self: Repo, arena: Allocator) Error![]const u8 {
         if (self.git_dir) |known| return known;
-        const out = try run(arena, self.io, self.root, &.{ "git", "rev-parse", "--absolute-git-dir" });
+        const out = try self.read(arena, &.{ "git", "rev-parse", "--absolute-git-dir" });
         return std.mem.trim(u8, out, "\r\n");
     }
 
     pub fn resolve(self: Repo, arena: Allocator, revision: []const u8) Error!?[]const u8 {
         if (revision.len == 0 or revision[0] == '-') return null;
         const commit = try std.fmt.allocPrint(arena, "{s}^{{commit}}", .{revision});
-        const out = run(arena, self.io, self.root, &.{
+        const out = self.read(arena, &.{
             "git", "rev-parse", "--verify", "--quiet", "--end-of-options", commit,
         }) catch |err| switch (err) {
             error.GitFailed => return null,
@@ -455,7 +549,7 @@ pub const Repo = struct {
     }
 
     pub fn worktrees(self: Repo, arena: Allocator) Error![]Worktree {
-        const out = try run(arena, self.io, self.root, &.{ "git", "worktree", "list", "--porcelain" });
+        const out = try self.read(arena, &.{ "git", "worktree", "list", "--porcelain" });
         const list = try parseWorktrees(arena, out);
         for (list) |*wt| {
             if (wt.bare) continue;
@@ -466,7 +560,7 @@ pub const Repo = struct {
     }
 
     pub fn currentWorktree(self: Repo, arena: Allocator) Error!Worktree {
-        const out = try run(arena, self.io, self.root, &.{
+        const out = try self.read(arena, &.{
             "git", "status", "--porcelain=v2", "--branch", "--untracked-files=all",
         });
         var current: Worktree = .{ .path = self.root, .status = parseStatus(out) };
@@ -485,32 +579,32 @@ pub const Repo = struct {
     pub fn snapshot(self: Repo, arena: Allocator, limit: u32, scope: Snapshot.Scope) Error!Snapshot {
         var limit_buf: [16]u8 = undefined;
         const limit_arg = std.fmt.bufPrint(&limit_buf, "{d}", .{limit}) catch unreachable;
-        var merging: Job = .start(self.io, self.root, &merge_argv);
+        var merging: Job = .start(self.io, self.root, self.env, &merge_argv);
         defer merging.drop(self.io);
-        var listed: Job = .start(self.io, self.root, &.{ "git", "worktree", "list", "--porcelain" });
+        var listed: Job = .start(self.io, self.root, self.env, &.{ "git", "worktree", "list", "--porcelain" });
         defer listed.drop(self.io);
-        var heads: Job = .start(self.io, self.root, &branches_argv);
+        var heads: Job = .start(self.io, self.root, self.env, &branches_argv);
         defer heads.drop(self.io);
-        var remotes: Job = .start(self.io, self.root, &remotes_argv);
+        var remotes: Job = .start(self.io, self.root, self.env, &remotes_argv);
         defer remotes.drop(self.io);
-        var logged: Job = .start(self.io, self.root, &.{
+        var logged: Job = .start(self.io, self.root, self.env, &.{
             "git", "log",     "--exclude=refs/stash", "--all", "--date-order", "--decorate=full",
             "-n",  limit_arg, log_format,             "HEAD",
         });
         defer logged.drop(self.io);
-        var stashed: Job = .start(self.io, self.root, &stash_argv);
+        var stashed: Job = .start(self.io, self.root, self.env, &stash_argv);
         defer stashed.drop(self.io);
-        var settings: Job = .start(self.io, self.root, &.{ "git", "config", "--list", "-z" });
+        var settings: Job = .start(self.io, self.root, self.env, &.{ "git", "config", "--list", "-z" });
         defer settings.drop(self.io);
-        var current: Job = .start(self.io, self.root, &status_argv);
+        var current: Job = .start(self.io, self.root, self.env, &status_argv);
         defer current.drop(self.io);
         var changing: ChangeJobs = .start(self);
         defer changing.drop(self.io);
-        var shown: Job = .start(self.io, self.root, &(show_argv ++ .{ "--end-of-options", "HEAD" }));
+        var shown: Job = .start(self.io, self.root, self.env, &(show_argv ++ .{ "--end-of-options", "HEAD" }));
         defer shown.drop(self.io);
-        var located: Job = .start(self.io, self.root, &.{ "git", "rev-parse", "--absolute-git-dir" });
+        var located: Job = .start(self.io, self.root, self.env, &.{ "git", "rev-parse", "--absolute-git-dir" });
         defer located.drop(self.io);
-        var pointing: Job = .start(self.io, self.root, &.{ "git", "for-each-ref", "--format=%(refname)\x1f%(symref:short)", "refs/remotes/*/HEAD" });
+        var pointing: Job = .start(self.io, self.root, self.env, &.{ "git", "for-each-ref", "--format=%(refname)\x1f%(symref:short)", "refs/remotes/*/HEAD" });
         defer pointing.drop(self.io);
 
         const list = try parseWorktrees(arena, try listed.finish(arena, self.io));
@@ -520,7 +614,7 @@ pub const Repo = struct {
         var late = false;
         for (list, jobs) |wt, *job| {
             if (wt.bare or std.mem.eql(u8, wt.path, self.root)) continue;
-            if (scope == .first_frame) late = true else job.* = .start(self.io, wt.path, &status_argv);
+            if (scope == .first_frame) late = true else job.* = .start(self.io, wt.path, self.env, &status_argv);
         }
 
         const merge_head = merging.finish(arena, self.io);
@@ -584,7 +678,7 @@ pub const Repo = struct {
         defer for (jobs) |*job| job.drop(self.io);
         for (list, jobs) |wt, *job| {
             if (wt.bare or std.mem.eql(u8, wt.path, self.root)) continue;
-            job.* = .start(self.io, wt.path, &status_argv);
+            job.* = .start(self.io, wt.path, self.env, &status_argv);
         }
         for (list, jobs) |*wt, *job| {
             if (job.child == null and job.failure == null) continue;
@@ -594,7 +688,7 @@ pub const Repo = struct {
     }
 
     pub fn stashes(self: Repo, arena: Allocator) Error![]Commit {
-        const out = run(arena, self.io, self.root, &stash_argv) catch |err| switch (err) {
+        const out = self.read(arena, &stash_argv) catch |err| switch (err) {
             error.GitFailed => return &.{},
             else => |e| return e,
         };
@@ -613,11 +707,11 @@ pub const Repo = struct {
     }
 
     pub fn branches(self: Repo, arena: Allocator) Error![]Branch {
-        return parseBranches(arena, try run(arena, self.io, self.root, &branches_argv));
+        return parseBranches(arena, try self.read(arena, &branches_argv));
     }
 
     pub fn remoteBranches(self: Repo, arena: Allocator, local: []const Branch) Error![]Branch {
-        return parseRemoteBranches(arena, try run(arena, self.io, self.root, &remotes_argv), local);
+        return parseRemoteBranches(arena, try self.read(arena, &remotes_argv), local);
     }
 
     pub fn changes(self: Repo, arena: Allocator) Error!Details {
@@ -629,7 +723,7 @@ pub const Repo = struct {
     fn finishChanges(self: Repo, arena: Allocator, jobs: *ChangeJobs) Error!Details {
         var files: std.ArrayList(FileChange) = .empty;
         const tracked = jobs.against_head.finish(arena, self.io) catch |err| switch (err) {
-            error.GitFailed => try run(arena, self.io, self.root, &.{
+            error.GitFailed => try self.read(arena, &.{
                 "git", "diff", "--numstat", "-z", "--no-renames", try self.base(arena), "--",
             }),
             else => |e| return e,
@@ -648,7 +742,7 @@ pub const Repo = struct {
     fn base(self: Repo, arena: Allocator) Error![]const u8 {
         const born = try self.act(arena, &.{ "git", "rev-parse", "--verify", "--quiet", "HEAD" });
         if (born.ok) return "HEAD";
-        const empty = try run(arena, self.io, self.root, &.{ "git", "hash-object", "-t", "tree", "/dev/null" });
+        const empty = try self.read(arena, &.{ "git", "hash-object", "-t", "tree", "/dev/null" });
         return std.mem.trim(u8, empty, "\r\n ");
     }
 
@@ -662,21 +756,21 @@ pub const Repo = struct {
         var paths: std.ArrayList([]const u8) = .empty;
         if (target) |revision| {
             const out = if (isRange(revision))
-                try run(arena, self.io, self.root, &.{ "git", "diff", "--name-only", "-z", "--end-of-options", revision, "--" })
+                try self.read(arena, &.{ "git", "diff", "--name-only", "-z", "--end-of-options", revision, "--" })
             else
-                try run(arena, self.io, self.root, &.{
+                try self.read(arena, &.{
                     "git", "show", "--name-only", "-z", "--format=", "--diff-merges=first-parent", "--end-of-options", revision, "--",
                 });
             var names = std.mem.tokenizeScalar(u8, out, 0);
             while (names.next()) |name| try paths.append(arena, name);
             return paths.items;
         }
-        const tracked = try run(arena, self.io, self.root, &.{
+        const tracked = try self.read(arena, &.{
             "git", "diff", "--name-only", "-z", "--no-renames", try self.base(arena), "--",
         });
         var names = std.mem.tokenizeScalar(u8, tracked, 0);
         while (names.next()) |name| try paths.append(arena, name);
-        const untracked = try run(arena, self.io, self.root, &.{
+        const untracked = try self.read(arena, &.{
             "git", "ls-files", "--others", "--exclude-standard", "-z",
         });
         var others = std.mem.tokenizeScalar(u8, untracked, 0);
@@ -685,7 +779,7 @@ pub const Repo = struct {
     }
 
     pub fn hasChanges(self: Repo, arena: Allocator) Error!bool {
-        const out = try run(arena, self.io, self.root, &.{ "git", "status", "--porcelain" });
+        const out = try self.read(arena, &.{ "git", "status", "--porcelain" });
         return std.mem.trim(u8, out, "\r\n ").len > 0;
     }
 
@@ -696,7 +790,7 @@ pub const Repo = struct {
         while (sides.next()) |side| {
             if (side.len == 0) continue;
             const commit = try std.fmt.allocPrint(arena, "{s}^{{commit}}", .{side});
-            _ = run(arena, self.io, self.root, &.{
+            _ = self.read(arena, &.{
                 "git", "rev-parse", "--verify", "--quiet", "--end-of-options", commit,
             }) catch |err| switch (err) {
                 error.GitFailed => return false,
@@ -723,18 +817,18 @@ pub const Repo = struct {
             });
         }
         for (only) |path| try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path}));
-        if (target != null) return run(arena, self.io, self.root, argv.items);
+        if (target != null) return self.read(arena, argv.items);
 
         var out: std.ArrayList(u8) = .empty;
-        try out.appendSlice(arena, try run(arena, self.io, self.root, argv.items));
+        try out.appendSlice(arena, try self.read(arena, argv.items));
 
-        const untracked = try run(arena, self.io, self.root, &.{
+        const untracked = try self.read(arena, &.{
             "git", "ls-files", "--others", "--exclude-standard", "-z",
         });
         var paths = std.mem.tokenizeScalar(u8, untracked, 0);
         while (paths.next()) |path| {
             if (only.len > 0 and !matchesAny(path, only)) continue;
-            const added = try runAllowing(arena, self.io, self.root, &.{
+            const added = try self.readAllowing(arena, &.{
                 "git", "diff", "--no-color", "--no-ext-diff", "--no-index", "--patch", "--", "/dev/null", path,
             }, 1);
             try out.appendSlice(arena, added);
@@ -744,18 +838,18 @@ pub const Repo = struct {
 
     pub fn details(self: Repo, arena: Allocator, hash: []const u8) Error!Details {
         if (hash.len == 0 or hash[0] == '-') return error.GitFailed;
-        return parseDetails(arena, try run(arena, self.io, self.root, &(show_argv ++ .{ "--end-of-options", hash })));
+        return parseDetails(arena, try self.read(arena, &(show_argv ++ .{ "--end-of-options", hash })));
     }
 };
 
 const show_argv = [_][]const u8{ "git", "show", "--numstat", "--diff-merges=first-parent", "--date=format:%Y-%m-%d %H:%M", show_format };
-const merge_argv = [_][]const u8{ "git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD" };
+const merge_argv = [_][]const u8{ "git", "show-ref", "--verify", "--quiet", "MERGE_HEAD" };
 const status_argv = [_][]const u8{ "git", "status", "--porcelain=v2", "--branch", "--untracked-files=all" };
 const stash_argv = [_][]const u8{ "git", "log", "-g", "--first-parent", log_format, "refs/stash", "--" };
 const branches_argv = [_][]const u8{ "git", "for-each-ref", "--sort=-committerdate", branch_format, "refs/heads" };
 const remotes_argv = [_][]const u8{
-    "git",                                        "for-each-ref", "--sort=-committerdate",
-    "--format=%(refname:short)\x1f%(objectname)", "refs/remotes",
+    "git",                                           "for-each-ref", "--sort=-committerdate",
+    "--format=%(refname:lstrip=2)\x1f%(objectname)", "refs/remotes",
 };
 
 pub const Snapshot = struct {
@@ -781,8 +875,8 @@ const ChangeJobs = struct {
 
     fn start(repo: Repo) ChangeJobs {
         return .{
-            .others = .start(repo.io, repo.root, &.{ "git", "ls-files", "--others", "--exclude-standard", "-z" }),
-            .against_head = .start(repo.io, repo.root, &.{ "git", "diff", "--numstat", "-z", "--no-renames", "HEAD", "--" }),
+            .others = .start(repo.io, repo.root, repo.env, &.{ "git", "ls-files", "--others", "--exclude-standard", "-z" }),
+            .against_head = .start(repo.io, repo.root, repo.env, &.{ "git", "diff", "--numstat", "-z", "--no-renames", "HEAD", "--" }),
         };
     }
 
@@ -796,10 +890,11 @@ const Job = struct {
     child: ?std.process.Child = null,
     failure: ?std.process.SpawnError = null,
 
-    fn start(io: Io, cwd: []const u8, argv: []const []const u8) Job {
+    fn start(io: Io, cwd: []const u8, env: ?*const std.process.Environ.Map, argv: []const []const u8) Job {
         const child = std.process.spawn(io, .{
             .argv = argv,
             .cwd = .{ .path = cwd },
+            .environ_map = env,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
@@ -872,7 +967,7 @@ test "a setting is read from the listed configuration and the last value wins" {
     try std.testing.expectEqual(null, configValue(list, "remote.origin.url"));
 }
 
-const branch_format = "--format=%(HEAD)\x1f%(refname:short)\x1f%(objectname)\x1f%(upstream:short)\x1f%(upstream:track,nobracket)";
+const branch_format = "--format=%(HEAD)\x1f%(refname:lstrip=2)\x1f%(objectname)\x1f%(upstream:lstrip=2)\x1f%(upstream:track,nobracket)";
 
 pub fn stashSubject(arena: Allocator, subject: []const u8) Allocator.Error![]const u8 {
     if (std.mem.cutPrefix(u8, subject, "On ")) |rest| {
@@ -1006,8 +1101,15 @@ pub fn isRange(revision: []const u8) bool {
     return std.mem.find(u8, revision, "..") != null;
 }
 
-fn runAllowing(arena: Allocator, io: Io, cwd: []const u8, argv: []const []const u8, max_code: u8) Error![]u8 {
-    const result = try std.process.run(arena, io, .{ .argv = argv, .cwd = .{ .path = cwd } });
+fn runWith(
+    arena: Allocator,
+    io: Io,
+    cwd: []const u8,
+    env: ?*const std.process.Environ.Map,
+    argv: []const []const u8,
+    max_code: u8,
+) Error![]u8 {
+    const result = try std.process.run(arena, io, .{ .argv = argv, .cwd = .{ .path = cwd }, .environ_map = env });
     switch (result.term) {
         .exited => |code| if (code > max_code) return error.GitFailed,
         else => return error.GitFailed,
@@ -1016,15 +1118,7 @@ fn runAllowing(arena: Allocator, io: Io, cwd: []const u8, argv: []const []const 
 }
 
 pub fn run(arena: Allocator, io: Io, cwd: []const u8, argv: []const []const u8) Error![]u8 {
-    const result = try std.process.run(arena, io, .{
-        .argv = argv,
-        .cwd = .{ .path = cwd },
-    });
-    switch (result.term) {
-        .exited => |code| if (code != 0) return error.GitFailed,
-        else => return error.GitFailed,
-    }
-    return result.stdout;
+    return runWith(arena, io, cwd, null, argv, 0);
 }
 
 pub fn isHash(text: []const u8) bool {
@@ -1533,4 +1627,21 @@ test "a commit cannot add entries or options to the log through its author or su
     try testing.expect(!isHash("--output=.git/config"));
     try testing.expect(!isHash("abc"));
     try testing.expect(isHash(real));
+}
+
+pub fn writesOutsideRemotes(refspecs: []const u8) bool {
+    var lines = std.mem.tokenizeAny(u8, refspecs, "\r\n");
+    while (lines.next()) |line| {
+        _, const spec = std.mem.cutScalar(u8, line, ' ') orelse continue;
+        _, const target = std.mem.cutScalar(u8, spec, ':') orelse continue;
+        if (target.len > 0 and !std.mem.startsWith(u8, target, "refs/remotes/")) return true;
+    }
+    return false;
+}
+
+test "a fetch into refs outside refs/remotes is recognised" {
+    try testing.expect(!writesOutsideRemotes("remote.origin.fetch +refs/heads/*:refs/remotes/origin/*\n"));
+    try testing.expect(writesOutsideRemotes("remote.origin.fetch +refs/*:refs/*\n"));
+    try testing.expect(writesOutsideRemotes("remote.a.fetch +refs/heads/*:refs/remotes/a/*\nremote.b.fetch +refs/heads/*:refs/heads/*\n"));
+    try testing.expect(!writesOutsideRemotes(""));
 }

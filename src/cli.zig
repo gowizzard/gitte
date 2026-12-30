@@ -792,7 +792,6 @@ fn worktreeCommand(context: Context) !void {
         const branch = entry.branch orelse continue;
         if (std.mem.eql(u8, branch, words[1])) target = entry.path;
     }
-    if (std.mem.eql(u8, target, context.repo.root)) context.fail("you are in this folder, it cannot be removed", .{});
     const outcome = try context.repo.removeWorktree(arena, target);
     _ = context.tell(.reload);
     if (!outcome.ok) context.fail("{s}", .{outcome.text});
