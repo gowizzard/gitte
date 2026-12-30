@@ -298,6 +298,11 @@ pub const App = struct {
     preferred_len: usize = 0,
 
     theme: Theme = .{},
+    seen_head_buf: [64]u8 = undefined,
+    seen_head_len: usize = 0,
+    seen_branch_buf: [256]u8 = undefined,
+    seen_branch_len: usize = 0,
+    seen_merge: bool = false,
     first_load: bool = false,
     late_statuses: bool = false,
     loaded_changes: ?git.Details = null,
@@ -1143,6 +1148,7 @@ pub const App = struct {
     }
 
     fn handle(self: *App, event: Event) !void {
+        if (self.input == null) self.rememberState();
         switch (event) {
             .winsize => |size| try self.vx.resize(self.gpa, self.tty.writer(), size),
             .color_report => |report| if (report.kind == .bg) self.theme.setBackground(report.value),
@@ -1526,6 +1532,7 @@ pub const App = struct {
                     },
                     .amend => {
                         if (text.len == 0) return self.setMessage("type a message first", .{});
+                        if (try self.movedOn()) return;
                         self.busy("saving…");
                         const arena = self.frame_arena.allocator();
                         var paths: ?[]const []const u8 = null;
@@ -1679,6 +1686,7 @@ pub const App = struct {
                     },
                 }
                 if (text.len == 0) return self.setMessage("type a message first", .{});
+                if (try self.movedOn()) return;
                 self.busy("committing…");
                 const arena = self.frame_arena.allocator();
                 var outcome: git.Outcome = undefined;
@@ -2410,6 +2418,31 @@ pub const App = struct {
             const shown = if (bar.gwidth(text) <= room) text else std.fmt.allocPrint(arena, "●{d}", .{status.changes}) catch return;
             if (bar.gwidth(shown) <= room) _ = put(bar, col + 2, 0, room, shown, .{ .fg = self.theme.warning(), .bg = bg });
         }
+    }
+
+    fn rememberState(self: *App) void {
+        const shown = self.currentWorktree() orelse return;
+        const branch = shown.branch orelse "";
+        if (shown.head.len > self.seen_head_buf.len or branch.len > self.seen_branch_buf.len) return;
+        @memcpy(self.seen_head_buf[0..shown.head.len], shown.head);
+        self.seen_head_len = shown.head.len;
+        @memcpy(self.seen_branch_buf[0..branch.len], branch);
+        self.seen_branch_len = branch.len;
+        self.seen_merge = self.merge.active;
+    }
+
+    fn movedOn(self: *App) !bool {
+        const arena = self.frame_arena.allocator();
+        const now = self.repo.currentWorktree(arena) catch return false;
+        const state = try self.repo.mergeState(arena);
+        const same = std.mem.eql(u8, self.seen_head_buf[0..self.seen_head_len], now.head) and
+            std.mem.eql(u8, self.seen_branch_buf[0..self.seen_branch_len], now.branch orelse "") and
+            state.active == self.seen_merge;
+        if (same and state.conflicts.len == 0) return false;
+        self.input = null;
+        try self.reload();
+        self.setError(if (same) "fix the conflicts first" else "the repository changed in the meantime, look at it and try again");
+        return true;
     }
 
     fn currentWorktree(self: *const App) ?git.Worktree {
