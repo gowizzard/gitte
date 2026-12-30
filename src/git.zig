@@ -2,11 +2,10 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const field_sep = "\x1f";
-pub const record_sep = "\x1e";
+const field_sep = "\x1f";
 
-pub const log_format = "--format=%H%x1f%P%x1f%an%x1f%ar%x1f%aI%x1f%D%x1f%s%x1e";
-pub const show_format = "--format=%an%x1f%ae%x1f%ad%x1f%B%x1e";
+pub const log_format = "--format=%H%x00%P%x00%an%x00%ar%x00%aI%x00%D%x00%s%x00";
+pub const show_format = "--format=%an%x00%ae%x00%ad%x00%B%x00";
 
 pub const Error = error{ GitFailed, NotARepository, NoSuchFolder, GitMissing } || Allocator.Error || std.process.RunError;
 
@@ -503,7 +502,7 @@ pub const Repo = struct {
         defer current.drop(self.io);
         var changing: ChangeJobs = .start(self);
         defer changing.drop(self.io);
-        var shown: Job = .start(self.io, self.root, &(show_argv ++ .{"HEAD"}));
+        var shown: Job = .start(self.io, self.root, &(show_argv ++ .{ "--end-of-options", "HEAD" }));
         defer shown.drop(self.io);
         var located: Job = .start(self.io, self.root, &.{ "git", "rev-parse", "--absolute-git-dir" });
         defer located.drop(self.io);
@@ -659,10 +658,10 @@ pub const Repo = struct {
         var paths: std.ArrayList([]const u8) = .empty;
         if (target) |revision| {
             const out = if (isRange(revision))
-                try run(arena, self.io, self.root, &.{ "git", "diff", "--name-only", "-z", revision, "--" })
+                try run(arena, self.io, self.root, &.{ "git", "diff", "--name-only", "-z", "--end-of-options", revision, "--" })
             else
                 try run(arena, self.io, self.root, &.{
-                    "git", "show", "--name-only", "-z", "--format=", "--diff-merges=first-parent", revision, "--",
+                    "git", "show", "--name-only", "-z", "--format=", "--diff-merges=first-parent", "--end-of-options", revision, "--",
                 });
             var names = std.mem.tokenizeScalar(u8, out, 0);
             while (names.next()) |name| try paths.append(arena, name);
@@ -707,11 +706,11 @@ pub const Repo = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         if (target) |revision| {
             if (isRange(revision)) {
-                try argv.appendSlice(arena, &.{ "git", "diff", "--no-color", "--no-ext-diff", "--patch", revision, "--" });
+                try argv.appendSlice(arena, &.{ "git", "diff", "--no-color", "--no-ext-diff", "--patch", "--end-of-options", revision, "--" });
             } else {
                 try argv.appendSlice(arena, &.{
-                    "git",       "show",                       "--no-color", "--no-ext-diff", "--patch",
-                    "--format=", "--diff-merges=first-parent", revision,     "--",
+                    "git",       "show",                       "--no-color",       "--no-ext-diff", "--patch",
+                    "--format=", "--diff-merges=first-parent", "--end-of-options", revision,        "--",
                 });
             }
         } else {
@@ -740,7 +739,8 @@ pub const Repo = struct {
     }
 
     pub fn details(self: Repo, arena: Allocator, hash: []const u8) Error!Details {
-        return parseDetails(arena, try run(arena, self.io, self.root, &(show_argv ++ .{hash})));
+        if (hash.len == 0 or hash[0] == '-') return error.GitFailed;
+        return parseDetails(arena, try run(arena, self.io, self.root, &(show_argv ++ .{ "--end-of-options", hash })));
     }
 };
 
@@ -1023,24 +1023,32 @@ pub fn run(arena: Allocator, io: Io, cwd: []const u8, argv: []const []const u8) 
     return result.stdout;
 }
 
+pub fn isHash(text: []const u8) bool {
+    if (text.len != 40 and text.len != 64) return false;
+    for (text) |char| {
+        if (!std.ascii.isHex(char)) return false;
+    }
+    return true;
+}
+
 pub fn parseLog(arena: Allocator, bytes: []const u8) Allocator.Error![]Commit {
     var commits: std.ArrayList(Commit) = .empty;
-    var records = std.mem.splitSequence(u8, bytes, record_sep);
-    while (records.next()) |raw| {
-        const record = std.mem.trimStart(u8, raw, "\r\n");
-        if (record.len == 0) continue;
-        var fields = std.mem.splitSequence(u8, record, field_sep);
-        const hash = fields.next() orelse continue;
-        const parents_raw = fields.next() orelse continue;
-        const author = fields.next() orelse continue;
-        const age = fields.next() orelse continue;
-        const date = fields.next() orelse continue;
-        const refs_raw = fields.next() orelse continue;
-        const subject = fields.rest();
+    var fields = std.mem.splitScalar(u8, bytes, 0);
+    while (true) {
+        const hash = std.mem.trimStart(u8, fields.next() orelse break, "\r\n");
+        const parents_raw = fields.next() orelse break;
+        const author = fields.next() orelse break;
+        const age = fields.next() orelse break;
+        const date = fields.next() orelse break;
+        const refs_raw = fields.next() orelse break;
+        const subject = fields.next() orelse break;
+        if (!isHash(hash)) break;
 
         var parents: std.ArrayList([]const u8) = .empty;
         var parent_it = std.mem.tokenizeScalar(u8, parents_raw, ' ');
-        while (parent_it.next()) |parent| try parents.append(arena, parent);
+        while (parent_it.next()) |parent| {
+            if (isHash(parent)) try parents.append(arena, parent);
+        }
 
         try commits.append(arena, .{
             .hash = hash,
@@ -1166,12 +1174,12 @@ pub fn parseRemoteBranches(arena: Allocator, bytes: []const u8, local: []const B
 }
 
 pub fn parseDetails(arena: Allocator, bytes: []const u8) Allocator.Error!Details {
-    const head, const tail = std.mem.cut(u8, bytes, record_sep) orelse .{ bytes, "" };
-    var fields = std.mem.splitSequence(u8, head, field_sep);
+    var fields = std.mem.splitScalar(u8, bytes, 0);
     const author = fields.next() orelse "";
     const email = fields.next() orelse "";
     const date = fields.next() orelse "";
-    const message = std.mem.trim(u8, fields.rest(), "\r\n ");
+    const message = std.mem.trim(u8, fields.next() orelse "", "\r\n ");
+    const tail = fields.rest();
 
     var files: std.ArrayList(FileChange) = .empty;
     try parseNumstat(arena, tail, &files);
@@ -1238,17 +1246,21 @@ test "parseLog reads commits with parents and refs" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    const c0 = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
+    const c1 = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+    const c2 = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+    const c3 = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
     const bytes =
-        "c3\x1fc2 c1\x1fAda\x1f2 hours ago\x1f2026-12-01T10:00:00+01:00\x1fHEAD -> refs/heads/main, refs/remotes/gitlab/main, tag: refs/tags/v1.0, refs/stash\x1fMerge feature\x1e\n" ++
-        "c2\x1fc0\x1fGrace\x1f3 days ago\x1f2026-11-28T10:00:00+01:00\x1frefs/heads/origin/login\x1fAdd login\x1e\n" ++
-        "c1\x1fc0\x1fAda\x1f4 days ago\x1f2026-11-27T10:00:00+01:00\x1f\x1fFix typo\x1e\n" ++
-        "c0\x1f\x1fAda\x1f5 days ago\x1f2026-11-26T10:00:00+01:00\x1f\x1fInitial commit\x1e\n";
+        c3 ++ "\x00" ++ c2 ++ " " ++ c1 ++ "\x00Ada\x002 hours ago\x002026-12-01T10:00:00+01:00\x00HEAD -> refs/heads/main, refs/remotes/gitlab/main, tag: refs/tags/v1.0, refs/stash\x00Merge feature\x00\n" ++
+        c2 ++ "\x00" ++ c0 ++ "\x00Grace\x003 days ago\x002026-11-28T10:00:00+01:00\x00refs/heads/origin/login\x00Add login\x00\n" ++
+        c1 ++ "\x00" ++ c0 ++ "\x00Ada\x004 days ago\x002026-11-27T10:00:00+01:00\x00\x00Fix typo\x00\n" ++
+        c0 ++ "\x00\x00Ada\x005 days ago\x002026-11-26T10:00:00+01:00\x00\x00Initial commit\x00\n";
     const commits = try parseLog(arena, bytes);
 
     try testing.expectEqual(4, commits.len);
-    try testing.expectEqualStrings("c3", commits[0].hash);
+    try testing.expectEqualStrings(c3, commits[0].hash);
     try testing.expectEqual(2, commits[0].parents.len);
-    try testing.expectEqualStrings("c1", commits[0].parents[1]);
+    try testing.expectEqualStrings(c1, commits[0].parents[1]);
     try testing.expectEqualStrings("2 hours", commits[0].age);
     try testing.expectEqualStrings("2026-12-01T10:00:00+01:00", commits[0].date);
     try testing.expectEqual(3, commits[0].refs.len);
@@ -1297,7 +1309,7 @@ test "parseDetails splits message and file changes" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const bytes = "Ada\x1fada@example.com\x1f2026-12-01 10:00\x1fAdd graph\n\nWith lanes.\n\x1e\n" ++
+    const bytes = "Ada\x00ada@example.com\x002026-12-01 10:00\x00Add graph\n\nWith lanes.\n\x00\n" ++
         "12\t3\tsrc/graph.zig\n-\t-\tassets/logo.png\n";
     const details = try parseDetails(arena, bytes);
 
@@ -1488,4 +1500,22 @@ test "countLines counts like git and leaves binary files open" {
     try testing.expectEqual(@as(?u32, 2), countLines("a\nb\n"));
     try testing.expectEqual(@as(?u32, 2), countLines("a\nb"));
     try testing.expect(countLines("a\x00b") == null);
+}
+
+test "a commit cannot add entries or options to the log through its author or subject" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const real = "abababababababababababababababababababab";
+    const forged = real ++ "\x00\x00#\x1e--output=.git/config\x1f\x1fEve\x1f2 days ago\x1f2026-01-01\x1f\x1fy\x002 days ago\x002026-01-01T00:00:00+00:00\x00\x00subject\x1e\x1f\x00\n";
+    const commits = try parseLog(arena, forged);
+    try testing.expectEqual(1, commits.len);
+    try testing.expectEqualStrings(real, commits[0].hash);
+
+    const option = "--output=x\x00\x00a\x00b\x00c\x00\x00s\x00\n" ++ real ++ "\x00\x00a\x00b\x00c\x00\x00s\x00\n";
+    try testing.expectEqual(0, (try parseLog(arena, option)).len);
+    try testing.expect(!isHash("--output=.git/config"));
+    try testing.expect(!isHash("abc"));
+    try testing.expect(isHash(real));
 }
