@@ -108,9 +108,42 @@ pub const Repo = struct {
     git_dir: ?[]const u8 = null,
 
     pub fn commitAll(self: Repo, arena: Allocator, message: []const u8) Error!Outcome {
+        const kept = self.keepIndex(arena);
         const staged = try self.act(arena, &.{ "git", "add", "-A" });
-        if (!staged.ok) return staged;
-        return self.act(arena, &.{ "git", "commit", "-m", message });
+        if (!staged.ok) return self.settle(kept, staged);
+        return self.settle(kept, try self.act(arena, &.{ "git", "commit", "-m", message }));
+    }
+
+    const KeptIndex = struct { index: []const u8, copy: []const u8, mtime: Io.Timestamp };
+
+    fn keepIndex(self: Repo, arena: Allocator) ?KeptIndex {
+        const out = self.read(arena, &.{ "git", "rev-parse", "--path-format=absolute", "--git-path", "index" }) catch return null;
+        const index = std.mem.trim(u8, out, "\r\n");
+        if (index.len == 0) return null;
+        const stat = std.Io.Dir.cwd().statFile(self.io, index, .{}) catch return null;
+        const copy = std.fmt.allocPrint(arena, "{s}.gitte", .{index}) catch return null;
+        std.Io.Dir.copyFileAbsolute(index, copy, self.io, .{}) catch return null;
+        return .{ .index = index, .copy = copy, .mtime = stat.mtime };
+    }
+
+    fn settle(self: Repo, kept: ?KeptIndex, outcome: Outcome) Outcome {
+        const saved = kept orelse return outcome;
+        const cwd = std.Io.Dir.cwd();
+        if (outcome.ok) {
+            cwd.deleteFile(self.io, saved.copy) catch {};
+            return outcome;
+        }
+        var lock_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const lock = std.fmt.bufPrint(&lock_buf, "{s}.lock", .{saved.index}) catch return outcome;
+        const taken = if (cwd.access(self.io, lock, .{})) true else |_| false;
+        if (taken) {
+            cwd.deleteFile(self.io, saved.copy) catch {};
+            return outcome;
+        }
+        cwd.setTimestamps(self.io, saved.copy, .{ .modify_timestamp = .{ .new = saved.mtime } }) catch {};
+        std.Io.Dir.renameAbsolute(saved.copy, lock, self.io) catch return outcome;
+        std.Io.Dir.renameAbsolute(lock, saved.index, self.io) catch {};
+        return outcome;
     }
 
     pub fn mergedPaths(self: Repo, arena: Allocator) Error![]const []const u8 {
@@ -134,9 +167,10 @@ pub const Repo = struct {
             } else false;
             if (!kept_out or brought) try paths.append(arena, file.path);
         }
+        const kept = self.keepIndex(arena);
         const staged = try self.stage(arena, paths.items);
-        if (staged.failed) |outcome| return outcome;
-        return self.act(arena, &.{ "git", "commit", "-m", message });
+        if (staged.failed) |outcome| return self.settle(kept, outcome);
+        return self.settle(kept, try self.act(arena, &.{ "git", "commit", "-m", message }));
     }
 
     fn stage(self: Repo, arena: Allocator, paths: []const []const u8) Error!Staged {
@@ -157,13 +191,14 @@ pub const Repo = struct {
     }
 
     pub fn commitPaths(self: Repo, arena: Allocator, message: []const u8, paths: []const []const u8) Error!Outcome {
+        const kept = self.keepIndex(arena);
         const staged = try self.stage(arena, paths);
-        if (staged.failed) |outcome| return outcome;
+        if (staged.failed) |outcome| return self.settle(kept, outcome);
 
         var commit: std.ArrayList([]const u8) = .empty;
         try commit.appendSlice(arena, &.{ "git", "commit", "-m", message, "--" });
         try commit.appendSlice(arena, staged.specs);
-        return self.act(arena, commit.items);
+        return self.settle(kept, try self.act(arena, commit.items));
     }
 
     pub fn pushRemote(self: Repo, arena: Allocator, branch: []const u8) Error!?[]const u8 {
@@ -282,14 +317,15 @@ pub const Repo = struct {
         var commit: std.ArrayList([]const u8) = .empty;
         try commit.appendSlice(arena, &.{ "git", "commit", "--amend" });
         var specs: []const []const u8 = &.{};
+        const kept = self.keepIndex(arena);
         if (paths) |list| {
             const staged = try self.stage(arena, list);
-            if (staged.failed) |outcome| return outcome;
+            if (staged.failed) |outcome| return self.settle(kept, outcome);
             specs = staged.specs;
             try commit.append(arena, "--only");
         } else {
             const staged = try self.act(arena, &.{ "git", "add", "-A" });
-            if (!staged.ok) return staged;
+            if (!staged.ok) return self.settle(kept, staged);
         }
         if (message) |text| {
             try commit.appendSlice(arena, &.{ "-m", text });
@@ -300,7 +336,7 @@ pub const Repo = struct {
         }
         try commit.append(arena, "--");
         try commit.appendSlice(arena, specs);
-        return self.act(arena, commit.items);
+        return self.settle(kept, try self.act(arena, commit.items));
     }
 
     pub fn stashPush(self: Repo, arena: Allocator, name: []const u8) Error!Outcome {
