@@ -4,7 +4,9 @@ pub const diff = @import("diff.zig");
 pub const forge = @import("forge.zig");
 pub const review = @import("review.zig");
 pub const text = @import("text.zig");
+pub const conflict = @import("conflict.zig");
 
 test {
+    _ = @import("git_test.zig");
     @import("std").testing.refAllDecls(@This());
 }
