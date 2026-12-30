@@ -392,12 +392,13 @@ pub const App = struct {
 
         var watcher: ?std.Io.Future(void) = null;
         var control_dir: []const u8 = "";
+        var registration: ?std.Io.File = null;
         const process_id: u32 = @intCast(if (builtin.os.tag == .linux) std.os.linux.getpid() else std.c.getpid());
         if (self.start == .browse) listen: {
             const arena = self.diff_arena.allocator();
             const git_dir = self.repo.gitDir(arena) catch break :listen;
             control_dir = self.gpa.dupe(u8, control.directory(arena, git_dir) catch break :listen) catch break :listen;
-            control.register(arena, self.io, control_dir, process_id) catch break :listen;
+            registration = control.register(arena, self.io, control_dir, process_id) catch break :listen;
             self.inbox = self.gpa.dupe(u8, control.inboxPath(arena, control_dir, process_id) catch break :listen) catch break :listen;
             watcher = self.io.concurrent(control.watch, .{ self.io, self.inbox, @as(*anyopaque, self), App.wake }) catch null;
         }
@@ -413,6 +414,7 @@ pub const App = struct {
         defer if (remote_task) |*task| task.cancel(self.io);
         defer {
             if (watcher) |*task| task.cancel(self.io);
+            if (registration) |file| file.close(self.io);
             if (control_dir.len > 0) {
                 control.unregister(self.frame_arena.allocator(), self.io, control_dir, process_id);
                 self.gpa.free(control_dir);

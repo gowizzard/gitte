@@ -23,9 +23,20 @@ fn openPath(arena: Allocator, dir: []const u8, id: u32) Allocator.Error![]const 
     return std.fmt.allocPrint(arena, "{s}/{d}.open", .{ dir, id });
 }
 
-pub fn register(arena: Allocator, io: Io, dir: []const u8, id: u32) !void {
+pub fn register(arena: Allocator, io: Io, dir: []const u8, id: u32) !Io.File {
     try Dir.cwd().createDirPath(io, dir);
-    try Dir.cwd().writeFile(io, .{ .sub_path = try openPath(arena, dir, id), .data = "" });
+    const file = try Dir.cwd().createFile(io, try openPath(arena, dir, id), .{ .truncate = false });
+    errdefer file.close(io);
+    _ = try file.tryLock(io, .exclusive);
+    return file;
+}
+
+fn alive(arena: Allocator, io: Io, dir: []const u8, id: u32) bool {
+    const file = Dir.cwd().openFile(io, openPath(arena, dir, id) catch return false, .{ .mode = .read_write }) catch return false;
+    defer file.close(io);
+    const free = file.tryLock(io, .exclusive) catch return false;
+    if (free) file.unlock(io);
+    return !free;
 }
 
 pub fn unregister(arena: Allocator, io: Io, dir: []const u8, id: u32) void {
@@ -92,7 +103,7 @@ pub fn send(arena: Allocator, io: Io, dir: []const u8, command: Command) !usize 
     for (ids.items) |id| {
         const inbox = try inboxPath(arena, dir, id);
         if (pending(io, inbox)) {
-            unregister(arena, io, dir, id);
+            if (!alive(arena, io, dir, id)) unregister(arena, io, dir, id);
         } else {
             delivered += 1;
         }
