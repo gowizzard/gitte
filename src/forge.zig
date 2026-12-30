@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_rules = @import("text.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -172,20 +173,40 @@ fn rank(pipeline: Pipeline) u8 {
     };
 }
 
-pub fn parseRequest(arena: Allocator, kind: Kind, body: []const u8) ?Request {
+pub fn safeUrl(url: []const u8, host: []const u8) []const u8 {
+    const rest = std.mem.cutPrefix(u8, url, "https://") orelse return "";
+    if (!std.ascii.startsWithIgnoreCase(rest, host)) return "";
+    if (rest.len <= host.len or rest[host.len] != '/') return "";
+    for (url) |char| {
+        if (char <= ' ' or char >= 0x7f) return "";
+    }
+    return url;
+}
+
+pub fn parseRequest(arena: Allocator, kind: Kind, host: []const u8, body: []const u8) ?Request {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     switch (kind) {
         .github => {
             const Entry = struct { number: u32 = 0, title: []const u8 = "", html_url: []const u8 = "", draft: bool = false };
             const parsed = std.json.parseFromSliceLeaky([]const Entry, arena, body, options) catch return null;
             if (parsed.len == 0) return null;
-            return .{ .number = parsed[0].number, .title = parsed[0].title, .url = parsed[0].html_url, .draft = parsed[0].draft };
+            return .{
+                .number = parsed[0].number,
+                .title = text_rules.clean(arena, parsed[0].title, .line) catch return null,
+                .url = safeUrl(parsed[0].html_url, host),
+                .draft = parsed[0].draft,
+            };
         },
         .gitlab => {
             const Entry = struct { iid: u32 = 0, title: []const u8 = "", web_url: []const u8 = "", draft: bool = false };
             const parsed = std.json.parseFromSliceLeaky([]const Entry, arena, body, options) catch return null;
             if (parsed.len == 0) return null;
-            return .{ .number = parsed[0].iid, .title = parsed[0].title, .url = parsed[0].web_url, .draft = parsed[0].draft };
+            return .{
+                .number = parsed[0].iid,
+                .title = text_rules.clean(arena, parsed[0].title, .line) catch return null,
+                .url = safeUrl(parsed[0].web_url, host),
+                .draft = parsed[0].draft,
+            };
         },
     }
 }
@@ -275,11 +296,49 @@ const Refusal = struct {
 
 const body_limit = 1024 * 1024;
 
-fn get(arena: Allocator, client: *std.http.Client, url: []const u8, kind: Kind, token: ?[]const u8) Answer {
-    return send(arena, client, url, kind, token, null);
+const request_limit: Io.Duration = .fromSeconds(20);
+
+fn get(arena: Allocator, io: Io, client: *std.http.Client, url: []const u8, kind: Kind, token: ?[]const u8) Io.Cancelable!Answer {
+    return send(arena, io, client, url, kind, token, null);
 }
 
-fn send(arena: Allocator, client: *std.http.Client, url: []const u8, kind: Kind, token: ?[]const u8, payload: ?[]const u8) Answer {
+fn send(
+    arena: Allocator,
+    io: Io,
+    client: *std.http.Client,
+    url: []const u8,
+    kind: Kind,
+    token: ?[]const u8,
+    payload: ?[]const u8,
+) Io.Cancelable!Answer {
+    const Raced = union(enum) { answer: Io.Cancelable!Answer, late: Io.Cancelable!void };
+    var results: [2]Raced = undefined;
+    var select: Io.Select(Raced) = .init(io, &results);
+    defer select.cancelDiscard();
+    select.concurrent(.answer, exchange, .{ arena, client, url, kind, token, payload }) catch {
+        return exchange(arena, client, url, kind, token, payload);
+    };
+    const limit: Io.Timeout = .{ .duration = .{ .raw = request_limit, .clock = .awake } };
+    select.concurrent(.late, Io.Timeout.sleep, .{ limit, io }) catch {};
+    return switch (try select.await()) {
+        .answer => |answer| answer,
+        .late => .unreachable_host,
+    };
+}
+
+fn gaveUp(err: anyerror) Io.Cancelable!Answer {
+    if (err == error.Canceled) return error.Canceled;
+    return .unreachable_host;
+}
+
+fn exchange(
+    arena: Allocator,
+    client: *std.http.Client,
+    url: []const u8,
+    kind: Kind,
+    token: ?[]const u8,
+    payload: ?[]const u8,
+) Io.Cancelable!Answer {
     const buffer = arena.alloc(u8, body_limit) catch return .unreachable_host;
     var body: std.Io.Writer = .fixed(buffer);
     var authorization: std.http.Client.Request.Headers.Value = .default;
@@ -287,19 +346,41 @@ fn send(arena: Allocator, client: *std.http.Client, url: []const u8, kind: Kind,
         authorization = .{ .override = std.fmt.allocPrint(arena, "Bearer {s}", .{secret}) catch return .unreachable_host };
     }
     const accept: []const u8 = if (kind == .github) "application/vnd.github+json" else "application/json";
-    const result = client.fetch(.{
-        .location = .{ .url = url },
-        .response_writer = &body,
+    const uri = std.Uri.parse(url) catch return .unreachable_host;
+    var request = client.request(if (payload == null) .GET else .POST, uri, .{
+        .version = .@"HTTP/1.0",
         .keep_alive = false,
         .redirect_behavior = .not_allowed,
-        .payload = payload,
         .headers = .{
             .authorization = authorization,
+            .accept_encoding = .{ .override = "identity" },
             .content_type = if (payload == null) .default else .{ .override = "application/json" },
         },
         .extra_headers = &.{.{ .name = "Accept", .value = accept }},
-    }) catch return .unreachable_host;
-    if (result.status != .ok and result.status != .created) return .{ .refused = .{ .code = result.status, .body = body.buffered() } };
+    }) catch |err| return gaveUp(err);
+    defer request.deinit();
+
+    if (payload) |bytes| {
+        request.transfer_encoding = .{ .content_length = bytes.len };
+        var out = request.sendBodyUnflushed(&.{}) catch |err| return gaveUp(err);
+        out.writer.writeAll(bytes) catch |err| return gaveUp(err);
+        out.end() catch |err| return gaveUp(err);
+        request.connection.?.flush() catch |err| return gaveUp(err);
+    } else {
+        request.sendBodiless() catch |err| return gaveUp(err);
+    }
+
+    var response = request.receiveHead(&.{}) catch |err| return gaveUp(err);
+    if (response.head.content_encoding != .identity) return .unreachable_host;
+    if (response.head.transfer_encoding != .none) return .unreachable_host;
+    const status = response.head.status;
+    var transfer: [64]u8 = undefined;
+    const reader = response.reader(&transfer);
+    _ = reader.streamRemaining(&body) catch |err| {
+        if (response.bodyErr()) |cause| return gaveUp(cause);
+        return gaveUp(err);
+    };
+    if (status != .ok and status != .created) return .{ .refused = .{ .code = status, .body = body.buffered() } };
     return .{ .body = body.buffered() };
 }
 
@@ -323,7 +404,7 @@ pub fn load(arena: Allocator, io: Io, query: Query) Error!Status {
     var reached = false;
     var refused: ?std.http.Status = null;
     if (query.head.len > 0) {
-        switch (get(arena, &client, try pipelineUrl(arena, remote, query.head), remote.kind, token)) {
+        switch (try get(arena, io, &client, try pipelineUrl(arena, remote, query.head), remote.kind, token)) {
             .body => |body| {
                 reached = true;
                 status.pipeline = parsePipeline(arena, remote.kind, body);
@@ -333,10 +414,10 @@ pub fn load(arena: Allocator, io: Io, query: Query) Error!Status {
         }
     }
     if (query.branch.len > 0) {
-        switch (get(arena, &client, try requestUrl(arena, remote, query.branch), remote.kind, token)) {
+        switch (try get(arena, io, &client, try requestUrl(arena, remote, query.branch), remote.kind, token)) {
             .body => |body| {
                 reached = true;
-                status.request = parseRequest(arena, remote.kind, body);
+                status.request = parseRequest(arena, remote.kind, remote.host, body);
             },
             .refused => |refusal| refused = refusal.code,
             .unreachable_host => return error.NotReachable,
@@ -407,9 +488,9 @@ pub fn createBody(arena: Allocator, kind: Kind, draft: Draft) Allocator.Error![]
     };
 }
 
-pub fn parseCreated(arena: Allocator, kind: Kind, body: []const u8) ?Request {
+pub fn parseCreated(arena: Allocator, kind: Kind, host: []const u8, body: []const u8) ?Request {
     const wrapped = std.fmt.allocPrint(arena, "[{s}]", .{body}) catch return null;
-    const request = parseRequest(arena, kind, wrapped) orelse return null;
+    const request = parseRequest(arena, kind, host, wrapped) orelse return null;
     if (request.number == 0) return null;
     return request;
 }
@@ -421,28 +502,32 @@ pub fn parseProblem(arena: Allocator, body: []const u8) []const u8 {
         if (errors == .array) for (errors.array.items) |item| {
             if (item != .object) continue;
             const reason = item.object.get("message") orelse continue;
-            if (reason == .string and reason.string.len > 0) return reason.string;
+            if (reason == .string and reason.string.len > 0) return text_rules.clean(arena, reason.string, .line) catch "";
         };
     }
     const message = root.object.get("message") orelse return "";
-    return textOf(message);
+    return text_rules.clean(arena, textOf(message, 0), .line) catch "";
 }
 
-fn textOf(value: std.json.Value) []const u8 {
+const text_depth = 4;
+
+fn textOf(value: std.json.Value, depth: u8) []const u8 {
+    if (depth > text_depth) return "";
     return switch (value) {
         .string => |text| text,
         .array => |list| for (list.items) |item| {
-            const found = textOf(item);
+            const found = textOf(item, depth + 1);
             if (found.len > 0) break found;
         } else "",
         .object => |map| blk: {
             if (map.get("message")) |inner| {
-                const found = textOf(inner);
+                const found = textOf(inner, depth + 1);
                 if (found.len > 0) break :blk found;
             }
             var entries = map.iterator();
             while (entries.next()) |entry| {
-                const found = textOf(entry.value_ptr.*);
+                if (std.mem.eql(u8, entry.key_ptr.*, "message")) continue;
+                const found = textOf(entry.value_ptr.*, depth + 1);
                 if (found.len > 0) break :blk found;
             }
             break :blk "";
@@ -459,17 +544,17 @@ pub fn create(arena: Allocator, io: Io, draft: Draft) Error!Created {
     defer client.deinit();
 
     var result: Created = .{ .kind = remote.kind, .host = remote.host };
-    switch (get(arena, &client, try requestUrl(arena, remote, draft.source), remote.kind, token)) {
-        .body => |body| if (parseRequest(arena, remote.kind, body)) |existing| {
+    switch (try get(arena, io, &client, try requestUrl(arena, remote, draft.source), remote.kind, token)) {
+        .body => |body| if (parseRequest(arena, remote.kind, remote.host, body)) |existing| {
             result.request = existing;
             return result;
         },
         .refused => |refusal| return failure(refusal.code, true),
         .unreachable_host => return error.NotReachable,
     }
-    switch (send(arena, &client, try createUrl(arena, remote), remote.kind, token, try createBody(arena, remote.kind, draft))) {
+    switch (try send(arena, io, &client, try createUrl(arena, remote), remote.kind, token, try createBody(arena, remote.kind, draft))) {
         .body => |body| {
-            result.request = parseCreated(arena, remote.kind, body) orelse return error.NotReachable;
+            result.request = parseCreated(arena, remote.kind, remote.host, body) orelse return error.NotReachable;
             result.created = true;
         },
         .refused => |refusal| switch (refusal.code) {
@@ -558,19 +643,19 @@ test "parseRequest reads the number, the title and the address" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const pull = parseRequest(arena, .github,
+    const pull = parseRequest(arena, .github, "github.com",
         \\[{"number":12,"title":"Fix the login","html_url":"https://github.com/example/shop/pull/12","draft":true,"user":{"login":"x"}}]
     ).?;
     try std.testing.expectEqual(@as(u32, 12), pull.number);
     try std.testing.expectEqualStrings("Fix the login", pull.title);
     try std.testing.expect(pull.draft);
 
-    const merge = parseRequest(arena, .gitlab,
+    const merge = parseRequest(arena, .gitlab, "git.example.com",
         \\[{"iid":4,"id":900,"title":"Round totals","web_url":"https://git.example.com/team/shop/-/merge_requests/4"}]
     ).?;
     try std.testing.expectEqual(@as(u32, 4), merge.number);
     try std.testing.expectEqualStrings("https://git.example.com/team/shop/-/merge_requests/4", merge.url);
-    try std.testing.expect(parseRequest(arena, .gitlab, "[]") == null);
+    try std.testing.expect(parseRequest(arena, .gitlab, "git.example.com", "[]") == null);
 }
 
 test "parseCredential finds the secret and ignores an empty one" {
@@ -605,12 +690,12 @@ test "parseCreated reads the new request and parseProblem the reason of a refusa
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const merge = parseCreated(arena, .gitlab,
+    const merge = parseCreated(arena, .gitlab, "git.example.com",
         \\{"iid":5,"title":"Draft: Round totals","web_url":"https://git.example.com/team/shop/-/merge_requests/5","draft":true}
     ).?;
     try std.testing.expectEqual(@as(u32, 5), merge.number);
     try std.testing.expect(merge.draft);
-    try std.testing.expect(parseCreated(arena, .github, "{\"message\":\"Not Found\"}") == null);
+    try std.testing.expect(parseCreated(arena, .github, "github.com", "{\"message\":\"Not Found\"}") == null);
 
     try std.testing.expectEqualStrings(
         "Another open merge request already exists for this source branch: !9",
@@ -623,4 +708,37 @@ test "parseCreated reads the new request and parseProblem the reason of a refusa
     try std.testing.expectEqualStrings("can't be blank", parseProblem(arena, "{\"message\":{\"title\":[\"can't be blank\"]}}"));
     try std.testing.expectEqualStrings("Validation Failed", parseProblem(arena, "{\"message\":\"Validation Failed\",\"errors\":[{\"field\":\"head\",\"code\":\"invalid\"}]}"));
     try std.testing.expectEqualStrings("", parseProblem(arena, "not json"));
+}
+
+test "the address of a request must be on the host of the remote" {
+    try std.testing.expectEqualStrings("https://git.example.com/a/-/merge_requests/1", safeUrl("https://git.example.com/a/-/merge_requests/1", "git.example.com"));
+    try std.testing.expectEqualStrings("", safeUrl("https://other.invalid/1\necho PASTED\n", "git.example.com"));
+    try std.testing.expectEqualStrings("", safeUrl("https://git.example.com.other.invalid/1", "git.example.com"));
+    try std.testing.expectEqualStrings("", safeUrl("https://git.example.com/1\necho", "git.example.com"));
+    try std.testing.expectEqualStrings("", safeUrl("http://git.example.com/1", "git.example.com"));
+}
+
+test "the title and the reason from the host lose their control characters" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const found = parseRequest(arena, .gitlab, "git.example.com",
+        \\[{"iid":7,"title":"T\u001b]0;X\u0007E","web_url":"https://other.invalid/1\necho PASTED\n"}]
+    ).?;
+    try std.testing.expectEqualStrings("T\u{FFFD}]0;X\u{FFFD}E", found.title);
+    try std.testing.expectEqualStrings("", found.url);
+}
+
+test "a deeply nested refusal is read without running away" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(arena, "{\"message\":");
+    for (0..2000) |_| try body.append(arena, '[');
+    try body.appendSlice(arena, "\"deep\"");
+    for (0..2000) |_| try body.append(arena, ']');
+    try body.append(arena, '}');
+    try std.testing.expectEqualStrings("", parseProblem(arena, body.items));
+    try std.testing.expectEqualStrings("taken", parseProblem(arena, "{\"message\":{\"source\":[\"taken\"]}}"));
 }
