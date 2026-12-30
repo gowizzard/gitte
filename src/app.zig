@@ -379,6 +379,7 @@ pub const App = struct {
             self.first_load = true;
             try self.reload();
             self.loadDetails();
+            self.keepSshQuiet();
         }
         defer self.links.clear(&vx, tty.writer());
         defer self.reportStatus(null);
@@ -442,6 +443,15 @@ pub const App = struct {
             }
         }
         self.rex.close(self.frame_arena.allocator());
+    }
+
+    fn keepSshQuiet(self: *App) void {
+        if (self.env.get("GIT_SSH") != null) return;
+        const arena = self.frame_arena.allocator();
+        const configured = self.env.get("GIT_SSH_COMMAND") orelse (self.repo.setting(arena, "core.sshCommand") catch null) orelse "ssh";
+        if (std.mem.find(u8, configured, "BatchMode") != null) return;
+        const quiet = std.fmt.allocPrint(arena, "{s} -o BatchMode=yes", .{configured}) catch return;
+        self.env.put("GIT_SSH_COMMAND", quiet) catch {};
     }
 
     fn fetchInBackground(repo: git.Repo, context: *anyopaque) void {
@@ -529,12 +539,13 @@ pub const App = struct {
             const branch = current.branch orelse break :ask;
             const forced = cliForge(self.repo.setting(arena, "gitte.forge") catch null) catch break :ask;
             const url = (self.repo.remoteUrl(arena, branch) catch null) orelse break :ask;
-            if (url.len > query.url_buf.len or branch.len > query.branch_buf.len) break :ask;
+            const source = self.repo.remoteBranch(arena, branch) catch branch;
+            if (url.len > query.url_buf.len or source.len > query.branch_buf.len) break :ask;
             query.forced = forced;
             query.url_len = url.len;
             @memcpy(query.url_buf[0..url.len], url);
-            query.branch_len = branch.len;
-            @memcpy(query.branch_buf[0..branch.len], branch);
+            query.branch_len = source.len;
+            @memcpy(query.branch_buf[0..source.len], source);
             if (current.status.upstream and current.status.ahead == 0 and current.head.len <= query.head_buf.len) {
                 query.head_len = current.head.len;
                 @memcpy(query.head_buf[0..current.head.len], current.head);
@@ -1609,7 +1620,7 @@ pub const App = struct {
                             .env = self.env,
                             .remote_url = url,
                             .forced = forced,
-                            .source = branch,
+                            .source = self.repo.remoteBranch(arena, branch) catch branch,
                             .target = self.target_buf[0..self.target_len],
                             .title = text,
                         }) catch |err| {

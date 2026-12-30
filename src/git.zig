@@ -366,6 +366,12 @@ pub const Repo = struct {
         return self.setting(arena, key);
     }
 
+    pub fn remoteBranch(self: Repo, arena: Allocator, branch: []const u8) Error![]const u8 {
+        const key = try std.fmt.allocPrint(arena, "branch.{s}.merge", .{branch});
+        const tracked = try self.setting(arena, key) orelse return branch;
+        return std.mem.cutPrefix(u8, tracked, "refs/heads/") orelse branch;
+    }
+
     pub fn mainBranch(self: Repo, arena: Allocator, remote: []const u8) Error!?[]const u8 {
         const ref = try std.fmt.allocPrint(arena, "refs/remotes/{s}/HEAD", .{remote});
         if (self.remote_heads) |list| return remoteHead(list, ref, remote);
@@ -419,7 +425,27 @@ pub const Repo = struct {
 
     pub fn deleteBranch(self: Repo, arena: Allocator, branch: []const u8) Error!Outcome {
         if (branch.len == 0 or branch[0] == '-') return .{ .ok = false, .text = invalid_name };
-        return self.act(arena, &.{ "git", "branch", "--delete", "--", branch });
+        const ref = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{branch});
+        const listed = self.read(arena, &.{ "git", "for-each-ref", "--format=%(refname)%00%(symref)", ref }) catch "";
+        const exact = try std.fmt.allocPrint(arena, "{s}\x00\n", .{ref});
+        if (!std.mem.eql(u8, listed, exact)) return .{ .ok = false, .text = "there is no branch with that name" };
+        for (try self.worktrees(arena)) |entry| {
+            const open_branch = entry.branch orelse continue;
+            if (std.mem.eql(u8, open_branch, branch)) return .{ .ok = false, .text = "that branch is open in a worktree, switch to another branch there first" };
+        }
+        const exclude = try std.fmt.allocPrint(arena, "--exclude={s}", .{branch});
+        const left = self.read(arena, &.{ "git", "rev-list", "-1", ref, "--not", exclude, "--branches", "--remotes" }) catch {
+            return .{ .ok = false, .text = "git failed" };
+        };
+        const only_here = std.mem.trim(u8, left, "\r\n ");
+        if (only_here.len > 0) {
+            return .{ .ok = false, .text = try std.fmt.allocPrint(
+                arena,
+                "that branch has commits that are nowhere else, the newest is {s}; merge it first",
+                .{only_here[0..@min(only_here.len, 7)]},
+            ) };
+        }
+        return self.act(arena, &.{ "git", "branch", "--delete", "--force", "--", branch });
     }
 
     pub fn discard(self: Repo, arena: Allocator, path: []const u8) Error!Outcome {
@@ -947,12 +973,29 @@ test "the main branch of a remote is read from the listed remote heads" {
     try std.testing.expectEqual(null, remoteHead(list, "refs/remotes/other/HEAD", "other"));
 }
 
+fn sameKey(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    const first = std.mem.findScalar(u8, a, '.') orelse return std.ascii.eqlIgnoreCase(a, b);
+    const last = std.mem.findScalarLast(u8, a, '.') orelse first;
+    if (!std.ascii.eqlIgnoreCase(a[0..first], b[0..first])) return false;
+    if (!std.ascii.eqlIgnoreCase(a[last..], b[last..])) return false;
+    return std.mem.eql(u8, a[first..last], b[first..last]);
+}
+
+test "config keys compare like git compares them" {
+    const list = "remote.pushdefault\nfork\x00branch.Fix.pushremote\nmine\x00core.sshcommand\nssh -i key\x00";
+    try testing.expectEqualStrings("fork", configValue(list, "remote.pushDefault").?);
+    try testing.expectEqualStrings("mine", configValue(list, "branch.Fix.pushRemote").?);
+    try testing.expectEqual(null, configValue(list, "branch.fix.pushRemote"));
+    try testing.expectEqualStrings("ssh -i key", configValue(list, "core.sshCommand").?);
+}
+
 pub fn configValue(list: []const u8, key: []const u8) ?[]const u8 {
     var found: ?[]const u8 = null;
     var entries = std.mem.tokenizeScalar(u8, list, 0);
     while (entries.next()) |entry| {
         const name, const value = std.mem.cutScalar(u8, entry, '\n') orelse .{ entry, "" };
-        if (!std.mem.eql(u8, name, key)) continue;
+        if (!sameKey(name, key)) continue;
         const text = std.mem.trim(u8, value, "\r\n ");
         found = if (text.len == 0) null else text;
     }
@@ -1084,6 +1127,12 @@ pub fn explain(output: []const u8) []const u8 {
         return "nothing to pull yet, push first";
     }
     if (std.mem.find(u8, output, "nothing to commit") != null) return "nothing to commit";
+    if (std.mem.find(u8, output, "Permission denied (") != null) {
+        return "ssh could not sign in without asking, add the key to the ssh agent or run the command once in a terminal";
+    }
+    if (std.mem.find(u8, output, "Host key verification failed") != null) {
+        return "ssh does not know this host yet, connect to it once in a terminal";
+    }
 
     var last: []const u8 = "git failed";
     var lines = std.mem.tokenizeAny(u8, output, "\r\n");

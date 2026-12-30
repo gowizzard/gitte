@@ -83,6 +83,16 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     for (folders.items) |name| {
         const dir = try std.fs.path.join(arena, &.{ base, name, "skills", "gitte" });
         const path = try std.fs.path.join(arena, &.{ dir, "SKILL.md" });
+        if (project) {
+            var walked: []const u8 = base;
+            for ([_][]const u8{ name, "skills", "gitte", "SKILL.md" }) |part| {
+                walked = try std.fs.path.join(arena, &.{ walked, part });
+                const stat = Dir.cwd().statFile(io, walked, .{ .follow_symlinks = false }) catch break;
+                if (stat.kind == .sym_link) {
+                    fail(arena, io, json, try std.fmt.allocPrint(arena, "{s} is a link, gitte does not write through links in a project", .{walked}));
+                }
+            }
+        }
         Dir.cwd().createDirPath(io, dir) catch
             fail(arena, io, json, try std.fmt.allocPrint(arena, "could not create {s}", .{dir}));
         Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text }) catch

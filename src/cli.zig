@@ -663,7 +663,7 @@ fn remote(context: Context) !void {
         .env = context.repo.env,
         .remote_url = url,
         .forced = forced,
-        .branch = branch,
+        .branch = try context.repo.remoteBranch(arena, branch),
         .head = if (current.status.upstream and current.status.ahead == 0) current.head else "",
     }) catch |err| switch (err) {
         error.NoRemote => context.fail("the remote is not on GitLab or GitHub over HTTPS or SSH", .{}),
@@ -709,7 +709,8 @@ fn requestCommand(context: Context) !void {
     const target = context.options.target orelse
         try context.repo.mainBranch(arena, try context.repo.remoteName(arena, branch)) orelse
         context.fail("the main branch of the remote is not known, name one with --target", .{});
-    if (std.mem.eql(u8, target, branch)) context.fail("{s} is the branch the request would merge into, switch to another branch or name one with --target", .{branch});
+    const source = try context.repo.remoteBranch(arena, branch);
+    if (std.mem.eql(u8, target, source)) context.fail("{s} is the branch the request would merge into, switch to another branch or name one with --target", .{source});
     const title = std.mem.trim(u8, context.options.title orelse try context.repo.lastSubject(arena), " \t\r\n");
     if (title.len == 0) context.fail("the request needs a title, pass one with --title", .{});
 
@@ -718,7 +719,7 @@ fn requestCommand(context: Context) !void {
         .env = context.repo.env,
         .remote_url = url,
         .forced = forced,
-        .source = branch,
+        .source = source,
         .target = target,
         .title = title,
         .text = context.options.text orelse "",
@@ -864,6 +865,15 @@ pub fn scopeOf(arena: Allocator, repo: git.Repo, words: []const []const u8, path
     var scope: Scope = .{};
     var given = words;
     if (!paths_only and words.len > 0 and try repo.isRevision(arena, words[0])) {
+        for (try repo.changedPaths(arena, null)) |changed| {
+            if (!git.matchesAny(changed, words[0..1])) continue;
+            no_match = try std.fmt.allocPrint(
+                arena,
+                "{s} is a revision and a file with changes, write -- {s} for the file or the full name of the revision",
+                .{ words[0], words[0] },
+            );
+            return error.NoMatch;
+        }
         scope.target = words[0];
         given = words[1..];
     }
