@@ -5,6 +5,7 @@ const gitte = @import("gitte");
 const model = gitte.diff;
 const git = gitte.git;
 const review = gitte.review;
+const selection = gitte.selection;
 const Theme = @import("theme.zig").Theme;
 const ui = @import("ui.zig");
 
@@ -34,6 +35,42 @@ pub const DiffView = struct {
     code_row_count: u16 = 0,
     code_y: u16 = 0,
     code_width: u16 = 0,
+    left_out: []const selection.Entry = &.{},
+    selectable: bool = false,
+
+    pub fn pickable(self: *const DiffView) bool {
+        if (!self.selectable or self.file >= self.diff.files.len) return false;
+        return self.diff.files[self.file].status == .modified;
+    }
+
+    pub fn hunkAt(self: *const DiffView, col: u16, row: u16) ?usize {
+        if (!self.pickable() or col >= self.code_width or row < self.code_y) return null;
+        const offset = row - self.code_y;
+        if (offset >= self.code_row_count) return null;
+        const index = self.code_rows[offset];
+        const lines = self.currentLines();
+        return if (index < lines.len and lines[index].kind == .hunk) index else null;
+    }
+
+    pub fn hunkNear(self: *const DiffView) ?usize {
+        if (!self.pickable()) return null;
+        const lines = self.currentLines();
+        if (lines.len == 0) return null;
+        var index = @min(self.top, lines.len - 1) + 1;
+        while (index > 0) {
+            index -= 1;
+            if (lines[index].kind == .hunk) return index;
+        }
+        for (lines, 0..) |line, position| {
+            if (line.kind == .hunk) return position;
+        }
+        return null;
+    }
+
+    pub fn leftOut(self: *const DiffView, index: usize) bool {
+        const lines = self.currentLines();
+        return index < lines.len and selection.has(self.left_out, lines[index].id);
+    }
 
     pub const Place = struct { line: u32, side: review.Side };
 
@@ -183,10 +220,15 @@ pub const DiffView = struct {
 
         self.code_y = 1;
         self.code_width = win.width;
+        const pick = self.pickable();
+        var out = if (self.hunkNear()) |near| near <= self.top and self.leftOut(near) else false;
         var row: u16 = 0;
         var index = self.top;
         while (row < body.height and index < file.lines.len) : (index += 1) {
-            var used = drawLine(body, row, file.lines[index], gutter, digits, theme, arena);
+            const line = file.lines[index];
+            if (line.kind == .hunk) out = pick and self.leftOut(index);
+            const state: Pick = if (!pick) .none else if (out) .out else .in;
+            var used = drawLine(body, row, line, gutter, digits, theme, arena, state);
             if (self.commentFor(index)) |comment| used += drawComment(body, row + used, comment.text, theme);
             var covered: u16 = 0;
             while (covered < used and row + covered < self.code_rows.len) : (covered += 1) {
@@ -255,6 +297,7 @@ pub const DiffView = struct {
 };
 
 const Gutter = enum { none, single, both };
+const Pick = enum { none, in, out };
 
 fn drawLine(
     win: Window,
@@ -264,6 +307,7 @@ fn drawLine(
     digits: u16,
     theme: *const Theme,
     arena: Allocator,
+    pick: Pick,
 ) u16 {
     const gutter_width: u16 = switch (gutter) {
         .none => 0,
@@ -279,6 +323,21 @@ fn drawLine(
         else
             line.text;
         const room = win.width - gutter_width - 1;
+        if (line.kind == .hunk and pick != .none) {
+            _ = ui.put(win, 1, row, 2, if (pick == .out) "○" else "✓", .{
+                .fg = if (pick == .out) theme.faint() else theme.positive(),
+            });
+            const words = if (pick == .out)
+                std.fmt.allocPrint(arena, "left out  {s}", .{line.text}) catch line.text
+            else
+                label;
+            const start: u16 = @max(gutter_width + 1, 3);
+            _ = ui.put(win, start, row, win.width -| (start + 1), ui.fit(arena, win, words, win.width -| (start + 1)), .{
+                .fg = theme.faint(),
+                .italic = true,
+            });
+            return 1;
+        }
         _ = ui.put(win, gutter_width + 1, row, room, ui.fit(arena, win, label, room), .{
             .fg = theme.faint(),
             .italic = line.kind == .hunk,
@@ -286,12 +345,12 @@ fn drawLine(
         return 1;
     }
 
-    const bg: Color = switch (line.kind) {
+    const bg: Color = if (pick == .out) .default else switch (line.kind) {
         .add => theme.tint(theme.positive_rgb),
         .del => theme.tint(theme.negative_rgb),
         else => .default,
     };
-    const fg: Color = switch (line.kind) {
+    const fg: Color = if (pick == .out) theme.faint() else switch (line.kind) {
         .add => theme.positive(),
         .del => theme.negative(),
         else => .default,

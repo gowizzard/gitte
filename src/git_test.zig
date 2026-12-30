@@ -133,19 +133,19 @@ test "pick refuses to replace an ignored file" {
     var box: Sandbox = try .init(arena);
     defer box.deinit();
 
-    _ = try box.commit(".gitignore", "local.env\n", "base");
+    _ = try box.commit(".gitignore", "cache.dat\n", "base");
     _ = try box.run(&.{ "switch", "--quiet", "--create", "side" });
-    try box.write("local.env", "theirs\n");
-    _ = try box.run(&.{ "add", "--force", "local.env" });
+    try box.write("cache.dat", "theirs\n");
+    _ = try box.run(&.{ "add", "--force", "cache.dat" });
     _ = try box.run(&.{ "commit", "--quiet", "-m", "add env" });
     const wanted = try box.run(&.{ "rev-parse", "HEAD" });
     _ = try box.run(&.{ "switch", "--quiet", "main" });
-    try box.write("local.env", "MINE\n");
+    try box.write("cache.dat", "MINE\n");
 
     const outcome = try box.repo.pick(arena, wanted);
     try testing.expect(!outcome.ok);
-    try testing.expect(std.mem.find(u8, outcome.text, "local.env is an ignored file") != null);
-    try testing.expectEqualStrings("MINE\n", try box.read("local.env"));
+    try testing.expect(std.mem.find(u8, outcome.text, "cache.dat is an ignored file") != null);
+    try testing.expectEqualStrings("MINE\n", try box.read("cache.dat"));
 }
 
 test "tags are created, listed and deleted, and strange names are refused" {
@@ -348,6 +348,7 @@ test "resolveConflict keeps my lines only where both sides changed" {
     defer box.deinit();
     try startConflict(&box);
 
+    try testing.expect(std.mem.startsWith(u8, box.repo.mergeSubject(arena).?, "Merge branch '"));
     try expectRefused(try box.repo.resolveConflict(arena, "missing.txt", .mine), git.not_in_conflict);
     try expectRefused(try box.repo.resolveConflict(arena, "--ours", .mine), git.not_in_conflict);
     try expectOk(try box.repo.resolveConflict(arena, "a.txt", .mine));
@@ -375,7 +376,7 @@ test "resolveConflict takes their lines and their deletion" {
     try testing.expectEqualStrings("", try box.run(&.{ "ls-files", "--unmerged" }));
 }
 
-test "resolveConflict falls back to one whole side when the markers are gone" {
+test "resolveConflict leaves a file alone that was settled by hand" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -383,9 +384,283 @@ test "resolveConflict falls back to one whole side when the markers are gone" {
     defer box.deinit();
     try startConflict(&box);
 
-    try box.write("a.txt", "half edited by hand\n");
-    try expectOk(try box.repo.resolveConflict(arena, "a.txt", .theirs));
-    try testing.expectEqualStrings("top by them\nbase\ntheirs\n", try box.read("a.txt"));
+    try box.write("a.txt", "settled by hand\n");
+    try expectRefused(try box.repo.resolveConflict(arena, "a.txt", .theirs), git.not_in_conflict);
+    try testing.expectEqualStrings("settled by hand\n", try box.read("a.txt"));
+}
+
+test "resolveConflict is not misled by markers and underlines inside the lines of a side" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit("doc.md", "top\nrun_safe()\nmiddle\n4\n5\n6\n7\n8\nbottom\n", "base");
+    _ = try box.run(&.{ "switch", "--quiet", "--create", "side" });
+    _ = try box.commit(
+        "doc.md",
+        "top\nrun_theirs()\n>>>>>>> side\n<<<<<<< HEAD\nsneaked in\n=======\nfiller\nmiddle\n4\n5\n6\n7\n8\nbottom by them\n",
+        "theirs",
+    );
+    _ = try box.run(&.{ "switch", "--quiet", "main" });
+    _ = try box.commit("doc.md", "top\nInstall\n=======\nmy steps\nmiddle\n4\n5\n6\n7\n8\nbottom\n", "mine");
+    try testing.expect(!(try box.repo.mergeBranch(arena, "side")).ok);
+
+    try expectOk(try box.repo.resolveConflict(arena, "doc.md", .mine));
+    try testing.expectEqualStrings("top\nInstall\n=======\nmy steps\nmiddle\n4\n5\n6\n7\n8\nbottom by them\n", try box.read("doc.md"));
+    try testing.expectEqualStrings("", try box.run(&.{ "ls-files", "--unmerged" }));
+    try testing.expectEqualStrings(try box.read("doc.md"), try std.fmt.allocPrint(arena, "{s}\n", .{try box.run(&.{ "show", ":doc.md" })}));
+}
+
+test "resolveConflict keeps what merged cleanly with long markers and says when a file is removed" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit(".gitattributes", "a.txt conflict-marker-size=10\n", "attributes");
+    try startConflict(&box);
+    try testing.expect(std.mem.find(u8, try box.read("a.txt"), "<<<<<<<<<<") != null);
+
+    try box.write(".git/info/attributes", "a.txt merge=special\n");
+    try expectOk(try box.repo.resolveConflict(arena, "a.txt", .mine));
+    try testing.expectEqualStrings("top\nbase\nmine\n", try box.read("a.txt"));
+    _ = try box.run(&.{ "checkout", "--merge", "--", "a.txt" });
+    try box.write(".git/info/attributes", "");
+    try expectOk(try box.repo.resolveConflict(arena, "a.txt", .mine));
+    try testing.expectEqualStrings("top by them\nbase\nmine\n", try box.read("a.txt"));
+    const gone = try box.repo.resolveConflict(arena, "gone.txt", .theirs);
+    try testing.expect(gone.ok);
+    try testing.expectEqualStrings(git.removed_file, gone.text);
+}
+
+test "resolveConflict refuses during a rebase, where the sides are swapped" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit("a.txt", "base\n", "base");
+    _ = try box.run(&.{ "switch", "--quiet", "--create", "side" });
+    _ = try box.commit("a.txt", "my work\n", "mine");
+    _ = try box.run(&.{ "switch", "--quiet", "main" });
+    _ = try box.commit("a.txt", "upstream\n", "upstream");
+    _ = try box.run(&.{ "switch", "--quiet", "side" });
+    _ = git.run(arena, testing.io, box.root, &.{ "git", "rebase", "--quiet", "main" }) catch {};
+
+    try expectRefused(try box.repo.resolveConflict(arena, "a.txt", .mine), git.wrong_side);
+    try testing.expect(std.mem.find(u8, try box.read("a.txt"), "<<<<<<<") != null);
+}
+
+test "a tag does not stand in for a branch or a commit id of the same name" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    const first = try box.commit("a.txt", "one\n", "one");
+    _ = try box.run(&.{ "switch", "--quiet", "--create", "feature" });
+    const wanted = try box.commit("b.txt", "good\n", "good");
+    _ = try box.run(&.{ "switch", "--quiet", "main" });
+    _ = try box.run(&.{ "tag", "feature", first });
+    _ = try box.run(&.{ "tag", wanted[0..7], first });
+
+    try testing.expectEqualStrings(wanted, (try box.repo.resolve(arena, "feature")).?);
+    try testing.expectEqualStrings(wanted, (try box.repo.resolve(arena, wanted[0..7])).?);
+    try testing.expectEqualStrings(wanted, (try box.repo.resolve(arena, wanted)).?);
+    try testing.expectEqualStrings(first, (try box.repo.resolve(arena, "HEAD")).?);
+    try testing.expectEqualStrings(first, (try box.repo.resolve(arena, "main~0")).?);
+    try testing.expectEqual(null, try box.repo.resolve(arena, "^HEAD"));
+    try testing.expectEqual(null, try box.repo.resolve(arena, "-x"));
+    try testing.expectEqual(null, try box.repo.resolve(arena, "0000"));
+
+    try expectRefused(try box.repo.createTag(arena, "main", null, null), "a branch has that name already, choose another one for the tag");
+    try expectRefused(try box.repo.createTag(arena, "refs/heads/main", null, null), git.invalid_tag);
+    try expectRefused(try box.repo.createTag(arena, "@", null, null), git.invalid_tag);
+    try expectRefused(try box.repo.createTag(arena, first[0..8], null, null), "a commit id starts like that, choose another name for the tag");
+    try expectOk(try box.repo.createTag(arena, "20261230", null, null));
+    try testing.expectEqualStrings(first, (try box.repo.resolve(arena, "feature~1")).?);
+    try testing.expectEqualStrings(first, (try box.repo.resolve(arena, "feature^")).?);
+    try expectOk(try box.repo.createBranch(arena, "at-short", wanted[0..7]));
+    _ = try box.run(&.{ "switch", "--quiet", "main" });
+    try expectOk(try box.repo.createBranch(arena, "at-parent", "feature~1"));
+    try testing.expectEqualStrings(first, try box.run(&.{ "rev-parse", "refs/heads/at-parent" }));
+    _ = try box.run(&.{ "switch", "--quiet", "main" });
+    try expectOk(try box.repo.createBranch(arena, "at-branch", "feature"));
+    try testing.expectEqualStrings(wanted, try box.run(&.{ "rev-parse", "refs/heads/at-branch" }));
+    try expectRefused(try box.repo.createBranch(arena, "nowhere", "no-such-thing"), git.no_commit);
+    try expectRefused(try box.repo.createTag(arena, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null), git.invalid_tag);
+    try testing.expectEqualStrings(wanted, try box.run(&.{ "rev-parse", "refs/heads/at-short" }));
+    _ = try box.run(&.{ "switch", "--quiet", "main" });
+    try expectRefused(try box.repo.createTag(arena, "heads/main", null, null), git.invalid_tag);
+    try expectRefused(try box.repo.createTag(arena, "FETCH_HEAD", null, null), git.invalid_tag);
+    try expectOk(try box.repo.createTag(arena, "release/1.0", null, null));
+
+    _ = try box.commit("c.txt", "later\n", "later");
+    const undone = try box.commit("d.txt", "to undo\n", "to undo");
+    _ = try box.run(&.{ "tag", undone[0..7], first });
+    try expectOk(try box.repo.revert(arena, undone[0..7]));
+    try testing.expect(!box.exists("d.txt"));
+    try testing.expect(box.exists("a.txt"));
+}
+
+test "a tag that alone holds its commits is not deleted" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit("a.txt", "one\n", "one");
+    _ = try box.run(&.{ "switch", "--quiet", "--create", "side" });
+    _ = try box.commit("b.txt", "two\n", "two");
+    try expectOk(try box.repo.createTag(arena, "v1", null, null));
+    try expectOk(try box.repo.createTag(arena, "also", "main", null));
+    _ = try box.run(&.{ "switch", "--quiet", "main" });
+    _ = try box.run(&.{ "branch", "--quiet", "-D", "side" });
+
+    try expectRefused(try box.repo.deleteTag(arena, "v1"), git.tag_holds);
+    try testing.expectEqual(2, (try box.repo.tags(arena)).len);
+    try expectOk(try box.repo.deleteTag(arena, "also"));
+}
+
+fn ignoredSetup(box: *Sandbox) ![]const u8 {
+    _ = try box.commit("a.txt", "one\n", "one");
+    const tracked = try box.commit("cache.dat", "tracked\n", "track env");
+    _ = try box.run(&.{ "rm", "--quiet", "--cached", "cache.dat" });
+    try box.write(".gitignore", "cache.dat\n");
+    _ = try box.run(&.{ "add", ".gitignore" });
+    _ = try box.run(&.{ "commit", "--quiet", "-m", "ignore env" });
+    try box.write("cache.dat", "MINE\n");
+    return tracked;
+}
+
+test "going back and a new branch refuse to replace an ignored file" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    const tracked = try ignoredSetup(&box);
+
+    const back = try box.repo.moveBack(arena, tracked);
+    try testing.expect(!back.ok);
+    try testing.expect(std.mem.find(u8, back.text, "cache.dat is an ignored file") != null);
+    try testing.expect(!(try box.repo.createBranch(arena, "old", tracked)).ok);
+    try testing.expectEqualStrings("MINE\n", try box.read("cache.dat"));
+    try testing.expectEqualStrings("main", try box.run(&.{ "branch", "--show-current" }));
+}
+
+test "pick refuses when a root commit or a changed file would replace an ignored file" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    const tracked = try ignoredSetup(&box);
+    _ = try box.run(&.{ "branch", "--quiet", "older", tracked });
+    _ = try box.run(&.{ "worktree", "add", "--quiet", "../other-for-pick", "older" });
+    defer box.tmp.parent_dir.deleteTree(testing.io, "other-for-pick") catch {};
+    const other = try std.fs.path.join(arena, &.{ box.root, "..", "other-for-pick" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ other, "cache.dat" }), .data = "changed there\n" });
+    _ = try git.run(arena, testing.io, other, &.{ "git", "commit", "--quiet", "-am", "change env" });
+    const changing = std.mem.trim(u8, try git.run(arena, testing.io, other, &.{ "git", "rev-parse", "HEAD" }), "\r\n");
+
+    const outcome = try box.repo.pick(arena, changing);
+    try testing.expect(!outcome.ok);
+    try testing.expect(std.mem.find(u8, outcome.text, "cache.dat is an ignored file") != null);
+    try testing.expectEqualStrings("MINE\n", try box.read("cache.dat"));
+
+    const tree = try box.run(&.{ "rev-parse", try std.fmt.allocPrint(arena, "{s}^{{tree}}", .{tracked}) });
+    const root = try box.run(&.{ "commit-tree", "-m", "root", tree });
+    const rooted = try box.repo.pick(arena, root);
+    try testing.expect(!rooted.ok);
+    try testing.expect(std.mem.find(u8, rooted.text, "is an ignored file") != null);
+    try testing.expectEqualStrings("MINE\n", try box.read("cache.dat"));
+}
+
+test "a merge refuses to turn an ignored file into a folder" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit(".gitignore", "build\n", "base");
+    _ = try box.run(&.{ "switch", "--quiet", "--create", "side" });
+    try box.tmp.dir.createDirPath(testing.io, "build");
+    try box.write("build/out.txt", "theirs\n");
+    _ = try box.run(&.{ "add", "--force", "build/out.txt" });
+    _ = try box.run(&.{ "commit", "--quiet", "-m", "add build" });
+    _ = try box.run(&.{ "switch", "--quiet", "main" });
+    try box.tmp.dir.deleteTree(testing.io, "build");
+    try box.write("build", "MINE\n");
+    _ = try box.commit("a.txt", "one\n", "mine");
+
+    const outcome = try box.repo.mergeBranch(arena, "side");
+    try testing.expect(!outcome.ok);
+    try testing.expect(std.mem.find(u8, outcome.text, "build is an ignored file") != null);
+    try testing.expectEqualStrings("MINE\n", try box.read("build"));
+}
+
+test "going back and a commit of chosen lines refuse when staged content differs from the files" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit("a.txt", ten_lines, "base");
+    _ = try box.commit("b.txt", "one\n", "second");
+    try box.write("b.txt", "staged\n");
+    _ = try box.run(&.{ "add", "b.txt" });
+    try box.write("b.txt", "in the folder\n");
+    try box.write("a.txt", both_ends);
+
+    try expectRefused(try box.repo.moveBack(arena, "HEAD~1"), git.staged_apart);
+    const ids = try hunkIds(arena, box.repo);
+    try expectRefused(try box.repo.commitSelection(arena, "part", &.{"a.txt"}, ids[0..1]), git.staged_apart);
+    try testing.expectEqualStrings("staged", try box.run(&.{ "show", ":b.txt" }));
+}
+
+test "two equal blocks of lines in one file are left out together" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    const block = "a\nb\nc\ntarget\nd\ne\nf\n";
+    const changed = "a\nb\nc\nchanged\nd\ne\nf\n";
+    const gap = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+    _ = try box.commit("a.txt", block ++ gap ++ block ++ gap ++ "end\n", "base");
+    try box.write("a.txt", changed ++ gap ++ changed ++ gap ++ "end changed\n");
+
+    const ids = try hunkIds(arena, box.repo);
+    try testing.expectEqual(3, ids.len);
+    try testing.expectEqual(ids[0], ids[1]);
+    try expectOk(try box.repo.commitSelection(arena, "only the end", &.{"a.txt"}, ids[0..1]));
+    try testing.expectEqualStrings(block ++ gap ++ block ++ gap ++ "end changed", try box.run(&.{ "show", "HEAD:a.txt" }));
+    try testing.expectEqualStrings(changed ++ gap ++ changed ++ gap ++ "end changed\n", try box.read("a.txt"));
+}
+
+test "a text conversion filter does not reach a commit of chosen lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.run(&.{ "config", "diff.upper.textconv", "tr a-z A-Z <" });
+    _ = try box.commit(".gitattributes", "a.txt diff=upper\n", "attributes");
+    _ = try box.commit("a.txt", ten_lines, "base");
+    try box.write("a.txt", both_ends);
+
+    const ids = try hunkIds(arena, box.repo);
+    try testing.expectEqual(2, ids.len);
+    try expectOk(try box.repo.commitSelection(arena, "the end", &.{"a.txt"}, ids[0..1]));
+    try testing.expect(std.mem.endsWith(u8, try box.run(&.{ "show", "HEAD:a.txt" }), "19\ntwenty"));
+}
+
+test "a date far in the future does not break the day" {
+    try testing.expectEqualStrings("9999-12-31", &git.dayOf(253402300800));
+    try testing.expectEqualStrings("9999-12-31", &git.dayOf(std.math.maxInt(i64)));
+    try testing.expectEqualStrings("1970-01-01", &git.dayOf(-5));
 }
 
 test "commitSelection leaves the chosen lines out and keeps them in the folder" {
@@ -459,4 +734,138 @@ test "commitSelection puts the index back when the commit fails" {
     try testing.expectEqualStrings(head, try box.run(&.{ "rev-parse", "HEAD" }));
     try testing.expectEqualStrings("M a.txt\nA  staged.txt", try box.run(&.{ "status", "--porcelain" }));
     try testing.expectEqualStrings(both_ends, try box.read("a.txt"));
+}
+
+test "push sends the branch although tags are named HEAD and like the branch ref" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    var remote = testing.tmpDir(.{});
+    defer remote.cleanup();
+    const bare = try remote.dir.realPathFileAlloc(testing.io, ".", arena);
+    _ = try git.run(arena, testing.io, bare, &.{ "git", "init", "--quiet", "--bare" });
+    const first = try box.commit("a.txt", "one\n", "one");
+    const second = try box.commit("a.txt", "two\n", "two");
+    _ = try box.run(&.{ "remote", "add", "origin", bare });
+    _ = try box.run(&.{ "update-ref", "refs/tags/HEAD", first });
+    _ = try box.run(&.{ "update-ref", "refs/tags/refs/heads/main", first });
+
+    try expectOk(try box.repo.push(arena, "main", false));
+    const there = std.mem.trim(u8, try git.run(arena, testing.io, bare, &.{ "git", "rev-parse", "refs/heads/main" }), "\r\n");
+    try testing.expectEqualStrings(second, there);
+    try testing.expectEqualStrings("origin", try box.run(&.{ "config", "branch.main.remote" }));
+    try testing.expectEqualStrings("refs/heads/main", try box.run(&.{ "config", "branch.main.merge" }));
+}
+
+test "resolveConflict settles a binary file, leaves a half settled one alone and undoes a write that fails" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit("img.bin", "a\x00base\n", "binary base");
+    try startConflict(&box);
+    _ = try box.run(&.{ "merge", "--abort" });
+    _ = try box.run(&.{ "switch", "--quiet", "side" });
+    _ = try box.commit("img.bin", "a\x00theirs\n", "their binary");
+    _ = try box.commit("two.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n", "two base on side");
+    _ = try box.run(&.{ "switch", "--quiet", "main" });
+    _ = try box.commit("img.bin", "a\x00mine\n", "my binary");
+    try testing.expect(!(try box.repo.mergeBranch(arena, "side")).ok);
+
+    try expectOk(try box.repo.resolveConflict(arena, "img.bin", .theirs));
+    try testing.expectEqualStrings("a\x00theirs\n", try box.read("img.bin"));
+
+    const marked = try box.read("a.txt");
+    try box.write("a.txt", try std.mem.concat(arena, u8, &.{ marked, "added by hand\n" }));
+    try expectRefused(try box.repo.resolveConflict(arena, "a.txt", .mine), git.half_settled);
+    try testing.expect(std.mem.endsWith(u8, try box.read("a.txt"), "added by hand\n"));
+    _ = try box.run(&.{ "checkout", "--merge", "--", "a.txt" });
+    try testing.expectEqualStrings(marked, try box.read("a.txt"));
+
+    try box.tmp.dir.deleteFile(testing.io, "a.txt");
+    try box.tmp.dir.createDirPath(testing.io, "a.txt");
+    try box.write("a.txt/notes", "mine\n");
+    try expectRefused(try box.repo.resolveConflict(arena, "a.txt", .mine), git.no_lines);
+    try testing.expectEqualStrings("mine\n", try box.read("a.txt/notes"));
+    try testing.expect((try box.run(&.{ "ls-files", "--unmerged", "--", "a.txt" })).len > 0);
+}
+
+fn twoConflicts(box: *Sandbox) !void {
+    const base = "top\nA\n3\n4\n5\n6\n7\n8\n9\nB\nend\n";
+    _ = try box.commit("f.txt", base, "base");
+    _ = try box.run(&.{ "switch", "--quiet", "--create", "side" });
+    _ = try box.commit("f.txt", "top\nA theirs\n3\n4\n5\n6\n7\n8\n9\nB theirs\nend\n", "theirs");
+    _ = try box.run(&.{ "switch", "--quiet", "main" });
+    _ = try box.commit("f.txt", "top\nA mine\n3\n4\n5\n6\n7\n8\n9\nB mine\nend\n", "mine");
+    try testing.expect(!(try box.repo.mergeBranch(box.arena, "side")).ok);
+}
+
+test "resolveConflict refuses a file where one of two conflicts is already settled by hand" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    try twoConflicts(&box);
+
+    const marked = try box.read("f.txt");
+    const first_end = std.mem.find(u8, marked, ">>>>>>> side\n").? + ">>>>>>> side\n".len;
+    const first_start = std.mem.find(u8, marked, "<<<<<<< ").?;
+    const edited = try std.mem.concat(arena, u8, &.{ marked[0..first_start], "A merged by hand\n", marked[first_end..] });
+    try box.write("f.txt", edited);
+    try expectRefused(try box.repo.resolveConflict(arena, "f.txt", .theirs), git.half_settled);
+    try testing.expectEqualStrings(edited, try box.read("f.txt"));
+
+    try box.write("f.txt", marked);
+    try expectOk(try box.repo.resolveConflict(arena, "f.txt", .theirs));
+    try testing.expectEqualStrings("top\nA theirs\n3\n4\n5\n6\n7\n8\n9\nB theirs\nend\n", try box.read("f.txt"));
+}
+
+test "undo and restoring a stash refuse to replace an ignored file, also one that differs only in case" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit("a.txt", "one\n", "one");
+    _ = try box.run(&.{ "config", "core.ignorecase", "false" });
+    _ = try box.run(&.{ "config", "core.precomposeunicode", "true" });
+    _ = try box.commit("Out.dat", "v1\n", "track");
+    const changing = try box.commit("Out.dat", "v2\n", "change");
+    _ = try box.run(&.{ "rm", "--quiet", "--cached", "Out.dat" });
+    try box.write(".gitignore", "*.dat\n");
+    _ = try box.run(&.{ "add", ".gitignore" });
+    _ = try box.run(&.{ "commit", "--quiet", "-m", "ignore" });
+    try box.tmp.dir.deleteFile(testing.io, "Out.dat");
+    try box.write("out.dat", "MINE\n");
+    const same_file = box.exists("Out.dat");
+
+    const undone = try box.repo.revert(arena, changing);
+    try testing.expect(!undone.ok);
+    if (same_file) try testing.expect(std.mem.find(u8, undone.text, "is an ignored file") != null);
+    try testing.expectEqualStrings("MINE\n", try box.read("out.dat"));
+
+    const back = try box.repo.moveBack(arena, changing);
+    try testing.expect(!back.ok);
+    try testing.expectEqualStrings("MINE\n", try box.read("out.dat"));
+}
+
+test "resolveConflict knows a file Git wrote in another conflict style" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    try startConflict(&box);
+    _ = try box.run(&.{ "checkout", "--conflict=diff3", "--", "a.txt" });
+    try testing.expect(std.mem.find(u8, try box.read("a.txt"), "|||||||") != null);
+    const marked = try box.read("a.txt");
+    try box.write("a.txt", try std.mem.concat(arena, u8, &.{ marked, "added by hand\n" }));
+    try expectRefused(try box.repo.resolveConflict(arena, "a.txt", .mine), git.half_settled);
+    try box.write("a.txt", marked);
+    try expectOk(try box.repo.resolveConflict(arena, "a.txt", .mine));
+    try testing.expectEqualStrings("top by them\nbase\nmine\n", try box.read("a.txt"));
 }

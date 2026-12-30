@@ -10,6 +10,7 @@ const graph_view = @import("graph_view.zig");
 const Links = graph_view.Links;
 const forge = gitte.forge;
 const review = gitte.review;
+const selection = gitte.selection;
 const Rex = @import("rex.zig").Rex;
 const Theme = @import("theme.zig").Theme;
 const DiffView = @import("diff_view.zig").DiffView;
@@ -115,6 +116,17 @@ const Action = enum {
     revert,
     add_worktree,
     request,
+    pick,
+    tag,
+    push_tag,
+    delete_tag,
+    go_back,
+    lost,
+    restore,
+    file_history,
+    keep_mine,
+    keep_theirs,
+    toggle_hunk,
 };
 
 pub const Start = union(enum) {
@@ -137,11 +149,11 @@ const Input = struct {
 
     fresh: bool = false,
 
-    const Kind = enum { commit, branch, discard, merge, abort, amend, stash, merge_branch, delete_branch, drop_stash, search, revert, worktree, remove_worktree, comment, request };
+    const Kind = enum { commit, branch, discard, merge, abort, amend, stash, merge_branch, delete_branch, drop_stash, search, revert, worktree, remove_worktree, comment, request, pick, tag, delete_tag, go_back, keep_mine, keep_theirs };
 
     fn asks(self: *const Input) bool {
         return switch (self.kind) {
-            .commit, .branch, .amend, .stash, .search, .worktree, .comment, .request => true,
+            .commit, .branch, .amend, .stash, .search, .worktree, .comment, .request, .tag => true,
             else => false,
         };
     }
@@ -172,12 +184,17 @@ const Input = struct {
             .remove_worktree => "remove",
             .comment => "save",
             .request => "create",
+            .pick => "copy",
+            .tag => "create",
+            .delete_tag => "delete",
+            .go_back => "go back",
+            .keep_mine, .keep_theirs => "keep",
         };
     }
 
     fn destructive(self: *const Input) bool {
         return switch (self.kind) {
-            .discard, .abort, .delete_branch, .drop_stash, .remove_worktree => true,
+            .discard, .abort, .delete_branch, .drop_stash, .remove_worktree, .delete_tag, .go_back, .keep_mine, .keep_theirs => true,
             else => false,
         };
     }
@@ -205,9 +222,11 @@ const Hint = struct {
     label: []const u8,
     action: ?Action = null,
     danger: bool = false,
+    rule: bool = false,
 };
 
 const Hit = struct {
+    choice: usize = 0,
     start: u16 = 0,
     end: u16 = 0,
     row: u16 = 0,
@@ -269,6 +288,19 @@ pub const App = struct {
     filter_buf: [240]u8 = undefined,
     filter_len: usize = 0,
     menu: ?usize = null,
+    menu_choice: usize = 0,
+    hunk_target: ?usize = null,
+    blame_buf: [200]u8 = undefined,
+    blame_len: usize = 0,
+    left_out: []const selection.Entry = &.{},
+    selection_changed: bool = false,
+    lost: ?[]const git.Lost = null,
+    lost_arena: std.heap.ArenaAllocator,
+    own: std.StringHashMapUnmanaged(void) = .empty,
+    history_path_buf: [240]u8 = undefined,
+    history_path_len: usize = 0,
+    history: []const []const u8 = &.{},
+    history_arena: std.heap.ArenaAllocator,
     details_lock: Io.Mutex = .init,
     details_wake: Io.Event = .unset,
     details_done: Io.Event = .unset,
@@ -348,6 +380,8 @@ pub const App = struct {
             .details_arena = .init(gpa),
             .diff_arena = .init(gpa),
             .filter_arena = .init(gpa),
+            .lost_arena = .init(gpa),
+            .history_arena = .init(gpa),
             .start = start,
             .repo = undefined,
             .rex = .init(io, env),
@@ -371,6 +405,8 @@ pub const App = struct {
         self.details_arena.deinit();
         self.diff_arena.deinit();
         self.filter_arena.deinit();
+        self.lost_arena.deinit();
+        self.history_arena.deinit();
     }
 
     pub fn run(self: *App) !void {
@@ -685,11 +721,14 @@ pub const App = struct {
         self.details = null;
         self.details_index = null;
         self.merge = .{};
+        self.own = .empty;
+        self.left_out = &.{};
         self.repo.config = null;
         self.repo.remote_heads = null;
         self.repo.git_dir = null;
         self.loaded_changes = null;
         self.loaded_head = null;
+        self.history_path_len = 0;
         _ = self.data_arena.reset(.retain_capacity);
         const arena = self.data_arena.allocator();
 
@@ -716,6 +755,11 @@ pub const App = struct {
         self.lanes = try graph.layout(arena, nodes);
         self.all_commits = self.commits;
         self.all_lanes = self.lanes;
+        if (loaded.git_dir) |git_dir| self.left_out = selection.load(arena, self.io, git_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unreadable => &.{},
+        };
+        try self.markOwn(arena);
         try self.applyFilter();
 
         self.selected = 0;
@@ -724,6 +768,70 @@ pub const App = struct {
         }
         self.side_selected = @min(self.side_selected, self.sideCount() -| 1);
         self.askRemote();
+    }
+
+    fn markOwn(self: *App, arena: Allocator) !void {
+        const current = self.currentWorktree() orelse return;
+        var places: std.StringHashMapUnmanaged(usize) = .empty;
+        for (self.all_commits, 0..) |commit, index| {
+            if (commit.kind == .commit) try places.put(arena, commit.hash, index);
+        }
+        var open: std.ArrayList([]const u8) = .empty;
+        try open.append(arena, current.head);
+        while (open.pop()) |hash| {
+            const index = places.get(hash) orelse continue;
+            const slot = try self.own.getOrPut(arena, hash);
+            if (slot.found_existing) continue;
+            for (self.all_commits[index].parents) |parent| try open.append(arena, parent);
+        }
+    }
+
+    fn isOwn(self: *const App, hash: []const u8) bool {
+        return self.own.contains(hash);
+    }
+
+    fn tagOf(commit: git.Commit) ?[]const u8 {
+        for (commit.refs) |ref| {
+            if (ref.kind == .tag) return ref.name;
+        }
+        return null;
+    }
+
+    fn canGoBack(self: *const App, commit: git.Commit) bool {
+        const current = self.currentWorktree() orelse return false;
+        if (self.merge.active or commit.kind != .commit or !self.isOwn(commit.hash)) return false;
+        if (std.mem.eql(u8, commit.hash, current.head)) return false;
+        if (!current.status.upstream) return true;
+        var after: usize = 0;
+        for (self.commits) |listed| {
+            if (std.mem.eql(u8, listed.hash, commit.hash)) break;
+            if (listed.kind == .commit and self.isOwn(listed.hash)) after += 1;
+        }
+        return after > 0 and after <= current.status.ahead;
+    }
+
+    fn historyOf(query: []const u8) ?[]const u8 {
+        const path = std.mem.cutPrefix(u8, query, "file:") orelse return null;
+        const trimmed = std.mem.trim(u8, path, " ");
+        return if (trimmed.len > 0) trimmed else null;
+    }
+
+    fn loadHistory(self: *App, path: []const u8) !void {
+        if (std.mem.eql(u8, self.history_path_buf[0..self.history_path_len], path) and self.history_path_len > 0) return;
+        _ = self.history_arena.reset(.retain_capacity);
+        self.history = &.{};
+        self.history_path_len = 0;
+        if (path.len > self.history_path_buf.len) return;
+        self.history = self.repo.fileHistory(self.history_arena.allocator(), path, log_limit) catch &.{};
+        @memcpy(self.history_path_buf[0..path.len], path);
+        self.history_path_len = path.len;
+    }
+
+    fn inHistory(self: *const App, hash: []const u8) bool {
+        for (self.history) |entry| {
+            if (std.mem.eql(u8, entry, hash)) return true;
+        }
+        return false;
     }
 
     fn filter(self: *const App) []const u8 {
@@ -762,7 +870,12 @@ pub const App = struct {
         }
         const arena = self.filter_arena.allocator();
         var found: std.ArrayList(git.Commit) = .empty;
-        for (self.all_commits) |commit| {
+        if (historyOf(query)) |path| {
+            try self.loadHistory(path);
+            for (self.all_commits) |commit| {
+                if (self.inHistory(commit.hash)) try found.append(arena, commit);
+            }
+        } else for (self.all_commits) |commit| {
             if (git.matches(commit, query)) try found.append(arena, commit);
         }
         const nodes = try arena.alloc(graph.Node, found.items.len);
@@ -963,9 +1076,32 @@ pub const App = struct {
         return self.commits[self.selected];
     }
 
+    fn lostItems(self: *App, entries: []const git.Lost) []const Hint {
+        const arena = self.frame_arena.allocator();
+        const list = arena.alloc(Hint, entries.len) catch return &.{};
+        for (entries, list) |entry, *hint| {
+            hint.* = .{
+                .label = std.fmt.allocPrint(arena, "{s}  {s}  {s}", .{ entry.hash[0..@min(entry.hash.len, 7)], entry.age, entry.subject }) catch return &.{},
+                .action = .restore,
+            };
+        }
+        return list;
+    }
+
+    fn primaryWrite(self: *const App) ?Hint {
+        if (self.hasChanges() or self.merge.active) return .{ .key = "c", .label = "commit", .action = .commit };
+        const current = self.currentWorktree() orelse return null;
+        if (current.status.behind > 0) return .{ .key = "u", .label = "pull", .action = .pull };
+        if (self.canPush()) return .{ .key = "p", .label = "push", .action = .push };
+        return null;
+    }
+
     fn menuItems(self: *App) []const Hint {
         const arena = self.frame_arena.allocator();
         var list: std.ArrayList(Hint) = .empty;
+        if (self.lost) |entries| return self.lostItems(entries);
+        const current_branch: []const u8 = if (self.currentWorktree()) |wt| wt.branch orelse "here" else "here";
+        const primary: ?Action = if (self.primaryWrite()) |hint| hint.action else null;
         if (self.focus == .sidebar) {
             if (self.sideCount() > 0) switch (self.sideItem(self.side_selected)) {
                 .worktree => |index| {
@@ -975,7 +1111,7 @@ pub const App = struct {
                     }
                 },
                 .branch, .remote => {
-                    if (self.layout.compact) list.appendSlice(arena, self.branchActions()) catch return &.{};
+                    list.appendSlice(arena, self.spoken(self.branchActions(), current_branch)) catch return &.{};
                     list.appendSlice(arena, &.{
                         .{ .key = "y", .label = "copy the branch name", .action = .copy },
                         .{ .key = "w", .label = "open in a new worktree", .action = .add_worktree },
@@ -984,30 +1120,66 @@ pub const App = struct {
             };
             list.append(arena, .{ .key = "n", .label = "new branch", .action = .new_branch }) catch return &.{};
         } else if (self.focus == .files) {
-            list.append(arena, .{ .key = "y", .label = "copy the file path", .action = .copy }) catch return &.{};
+            if (self.selectedFile()) |path| {
+                if (self.hasConflict(path)) list.appendSlice(arena, &.{
+                    .{ .key = "1", .label = "keep my lines", .action = .keep_mine },
+                    .{ .key = "2", .label = "keep their lines", .action = .keep_theirs },
+                }) catch return &.{};
+            }
+            list.appendSlice(arena, &.{
+                .{ .label = "history of this file", .action = .file_history },
+                .{ .key = "y", .label = "copy the file path", .action = .copy },
+            }) catch return &.{};
             if (self.picking()) list.append(arena, .{ .key = "x", .label = "discard this file", .action = .discard, .danger = true }) catch return &.{};
+            if (self.merge.active) list.append(arena, .{ .key = "a", .label = "abort merge", .action = .abort_merge, .danger = true }) catch return &.{};
         } else {
-            list.append(arena, if (self.filter().len > 0)
-                .{ .key = "esc", .label = "show all commits again", .action = .clear_search }
-            else
-                .{ .key = "/", .label = "search commits", .action = .search }) catch return &.{};
             if (self.layout.detail_width == 0 and self.filesAvailable()) {
                 list.append(arena, .{ .key = "→", .label = "view all files", .action = .focus_files }) catch return &.{};
             }
-            if (self.layout.detail_width == 0 and !self.layout.row_buttons) {
-                list.appendSlice(arena, self.rowActions()) catch return &.{};
+            if (!self.layout.row_buttons) {
+                list.appendSlice(arena, self.spoken(self.rowActions(), current_branch)) catch return &.{};
             }
             if (self.selectedCommit()) |commit| switch (commit.kind) {
-                .commit => list.appendSlice(arena, &.{
-                    .{ .key = "y", .label = "copy the commit id", .action = .copy },
-                    .{ .key = "v", .label = "undo this commit", .action = .revert },
-                    .{ .key = "n", .label = "new branch from here", .action = .new_branch },
-                    .{ .key = "w", .label = "new worktree from here", .action = .add_worktree },
-                }) catch return &.{},
+                .commit => {
+                    list.append(arena, .{ .key = "y", .label = "copy the commit id", .action = .copy }) catch return &.{};
+                    if (self.isOwn(commit.hash)) {
+                        list.append(arena, .{ .key = "v", .label = "undo this commit", .action = .revert }) catch return &.{};
+                    } else if (!self.merge.active) {
+                        list.append(arena, .{
+                            .key = "i",
+                            .label = if (self.layout.compact) "copy to my branch" else std.fmt.allocPrint(arena, "copy this commit to {s}", .{current_branch}) catch return &.{},
+                            .action = .pick,
+                        }) catch return &.{};
+                    }
+                    if (tagOf(commit)) |name| {
+                        list.appendSlice(arena, &.{
+                            .{ .key = "t", .label = std.fmt.allocPrint(arena, "push the tag {s}", .{name}) catch return &.{}, .action = .push_tag },
+                            .{ .label = std.fmt.allocPrint(arena, "delete the tag {s}", .{name}) catch return &.{}, .action = .delete_tag, .danger = true },
+                        }) catch return &.{};
+                    } else {
+                        list.append(arena, .{ .key = "t", .label = "tag this commit", .action = .tag }) catch return &.{};
+                    }
+                    list.append(arena, .{ .key = "n", .label = "new branch from here", .action = .new_branch }) catch return &.{};
+                    if (self.switchTarget() != null) {
+                        list.append(arena, .{ .key = "w", .label = "new worktree from here", .action = .add_worktree }) catch return &.{};
+                    }
+                    if (self.canGoBack(commit)) list.append(arena, .{
+                        .key = "b",
+                        .label = if (self.layout.compact) "go back to here" else std.fmt.allocPrint(arena, "move {s} back to this commit", .{current_branch}) catch return &.{},
+                        .action = .go_back,
+                        .danger = true,
+                    }) catch return &.{};
+                },
                 .stash => list.append(arena, .{ .key = "y", .label = "copy the commit id", .action = .copy }) catch return &.{},
                 .changes => list.append(arena, .{ .key = "n", .label = "new branch", .action = .new_branch }) catch return &.{},
             };
         }
+        if (self.focus == .files) return list.items;
+        if (list.items.len > 0) list.append(arena, .{ .label = "", .rule = true }) catch return &.{};
+        if (self.focus == .graph) list.append(arena, if (self.filter().len > 0)
+            .{ .label = "show all commits again", .action = .clear_search }
+        else
+            .{ .key = "/", .label = "search commits", .action = .search }) catch return &.{};
         if (self.remote_info.url_len > 0) {
             const info = &self.remote_info;
             const label = std.fmt.allocPrint(arena, "copy the link to {s} {s}{d}: {s}", .{
@@ -1018,9 +1190,23 @@ pub const App = struct {
             const label: []const u8 = if (self.remote_info.kind == .gitlab) "open a merge request" else "open a pull request";
             list.append(arena, .{ .key = "o", .label = label, .action = .request }) catch return &.{};
         }
+        if (!self.merge.active and self.focus == .graph) {
+            if (primary != .push and self.canPush()) list.append(arena, .{ .key = "p", .label = "push", .action = .push }) catch return &.{};
+            const behind = if (self.currentWorktree()) |wt| wt.status.behind > 0 else false;
+            if (primary != .pull and behind) list.append(arena, .{ .key = "u", .label = "pull from the remote", .action = .pull }) catch return &.{};
+        }
         list.append(arena, .{ .key = "r", .label = "fetch from the remote", .action = .reload }) catch return &.{};
+        if (self.focus == .graph and (self.onChanges() or self.onHead())) {
+            list.append(arena, .{ .label = "find lost commits", .action = .lost }) catch return &.{};
+        }
         if (self.layout.compact) list.append(arena, .{ .key = "q", .label = "quit", .action = .quit }) catch return &.{};
         return list.items;
+    }
+
+    fn selectedFile(self: *const App) ?[]const u8 {
+        const details = self.details orelse return null;
+        if (self.file_selected >= details.files.len) return null;
+        return details.files[self.file_selected].path;
     }
 
     fn canRequest(self: *const App) bool {
@@ -1057,6 +1243,72 @@ pub const App = struct {
         self.vx.copyToSystemClipboard(self.tty.writer(), .{ .text = text }, null) catch
             return self.setMessage("the terminal did not take the copy", .{});
         self.setMessage("copied {s}", .{shown});
+    }
+
+    fn noteAuthor(self: *App, view: *const DiffView, index: usize) void {
+        self.blame_len = 0;
+        if (view.file >= view.diff.files.len or git.isRange(view.revision)) return;
+        const file = view.diff.files[view.file];
+        if (index >= file.lines.len or file.status == .added) return;
+        const line = file.lines[index];
+        if (line.kind == .add) return;
+        const number = line.old orelse return;
+        const arena = self.diff_arena.allocator();
+        const revision: []const u8 = if (view.revision.len == 0)
+            "HEAD"
+        else
+            std.fmt.allocPrint(arena, "{s}^", .{view.revision}) catch return;
+
+        const Raced = union(enum) { found: git.Error![]const git.Blame, late: Io.Cancelable!void };
+        var results: [2]Raced = undefined;
+        var select: Io.Select(Raced) = .init(self.io, &results);
+        select.concurrent(.found, git.Repo.blame, .{ self.backgroundRepo(), arena, @as(?[]const u8, revision), file.path, number, number }) catch return;
+        select.concurrent(.late, Io.Timeout.sleep, .{ Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(400), .clock = .awake } }, self.io }) catch {};
+        const first = select.await() catch {
+            select.cancelDiscard();
+            return;
+        };
+        select.cancelDiscard();
+        const list = switch (first) {
+            .found => |answer| answer catch return,
+            .late => return,
+        };
+        if (list.len == 0 or !list[0].committed()) return;
+        const day = git.dayOf(list[0].time);
+        const text = std.fmt.bufPrint(&self.blame_buf, " {s}, {s}: {s}", .{ list[0].author, day, list[0].subject }) catch
+            (std.fmt.bufPrint(&self.blame_buf, " {s}, {s}", .{ list[0].author[0..@min(list[0].author.len, 80)], day }) catch return);
+        self.blame_len = text.len;
+    }
+
+    fn freshLeftOut(self: *App, arena: Allocator) selection.LoadError![]const selection.Entry {
+        const git_dir = self.repo.gitDir(arena) catch return &.{};
+        return selection.load(arena, self.io, git_dir);
+    }
+
+    fn leftOutIds(self: *App, arena: Allocator, paths: []const []const u8) ![]const u64 {
+        var ids: std.ArrayList(u64) = .empty;
+        for (try self.freshLeftOut(arena)) |entry| {
+            const included = for (paths) |path| {
+                if (std.mem.eql(u8, path, entry.path)) break true;
+            } else false;
+            if (included) try ids.append(arena, entry.id);
+        }
+        return ids.items;
+    }
+
+    fn pruneLeftOut(self: *App, arena: Allocator) !void {
+        const git_dir = self.repo.gitDir(arena) catch return;
+        const present = try self.repo.hunkIds(arena);
+        const known = selection.load(arena, self.io, git_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unreadable => return,
+        };
+        const kept = try selection.keep(arena, known, present);
+        selection.save(arena, self.io, git_dir, kept) catch {};
+    }
+
+    fn partly(self: *const App, path: []const u8) bool {
+        return selection.countFor(self.left_out, path) > 0;
     }
 
     fn isSkipped(self: *const App, path: []const u8) bool {
@@ -1141,6 +1393,30 @@ pub const App = struct {
         };
         if (self.merge.active) return &.{};
         return if (self.isRemoteOnly(target)) actions[0..2] else actions;
+    }
+
+    fn spoken(self: *App, short: []const Hint, current_branch: []const u8) []const Hint {
+        const arena = self.frame_arena.allocator();
+        const list = arena.dupe(Hint, short) catch return short;
+        const target = self.switchTarget() orelse "";
+        const on_stash = if (self.focus == .graph) if (self.selectedCommit()) |commit| commit.kind == .stash else false else false;
+        const room = self.vx.screen.width -| 6;
+        for (list) |*hint| {
+            const action = hint.action orelse continue;
+            const brief = hint.label;
+            defer if (hint.label.len > room and brief.len < hint.label.len) {
+                hint.label = brief;
+            };
+            hint.label = switch (action) {
+                .switch_branch => std.fmt.allocPrint(arena, "switch to {s}", .{target}) catch continue,
+                .merge_branch => std.fmt.allocPrint(arena, "merge {s} into {s}", .{ target, current_branch }) catch continue,
+                .discard => if (on_stash) "delete these stashed changes" else std.fmt.allocPrint(arena, "delete the branch {s}", .{target}) catch continue,
+                .stash => if (on_stash) "bring these changes back" else "set the changes aside",
+                .amend => "change the last commit",
+                else => continue,
+            };
+        }
+        return list;
     }
 
     fn rowActions(self: *App) []const Hint {
@@ -1247,6 +1523,7 @@ pub const App = struct {
     fn canPush(self: *const App) bool {
         const current = self.currentWorktree() orelse return false;
         if (current.branch == null) return false;
+        if (current.status.behind > 0) return false;
         return current.status.ahead > 0 or !current.status.upstream;
     }
 
@@ -1306,7 +1583,7 @@ pub const App = struct {
         } else {
             if (key.mods.ctrl or key.mods.alt or key.mods.super) return;
             const text = key.text orelse return;
-            const dashed = (input.kind == .branch or input.kind == .worktree) and std.mem.eql(u8, text, " ");
+            const dashed = (input.kind == .branch or input.kind == .worktree or input.kind == .tag) and std.mem.eql(u8, text, " ");
             input.append(if (dashed) "-" else text);
         }
         if (input.kind == .search) {
@@ -1348,18 +1625,24 @@ pub const App = struct {
         const items = self.menuItems();
         if (items.len == 0 or key.matches(Key.escape, .{}) or key.matches('.', .{}) or key.matches('q', .{})) {
             self.menu = null;
+            self.lost = null;
         } else if (key.matches('c', .{ .ctrl = true })) {
             try self.perform(.quit);
         } else if (key.matches('j', .{}) or key.matches(Key.down, .{})) {
-            self.menu = @min(selected + 1, items.len - 1);
+            var next = @min(selected + 1, items.len - 1);
+            if (items[next].rule and next + 1 < items.len) next += 1;
+            if (!items[next].rule) self.menu = next;
         } else if (key.matches('k', .{}) or key.matches(Key.up, .{})) {
-            self.menu = selected -| 1;
-        } else if (key.matches(Key.right, .{}) and self.focus == .graph and self.filesAvailable()) {
+            var next = @min(selected, items.len - 1) -| 1;
+            if (items[next].rule and next > 0) next -= 1;
+            if (!items[next].rule) self.menu = next;
+        } else if (key.matches(Key.right, .{}) and self.lost == null and self.focus == .graph and self.filesAvailable()) {
             self.menu = null;
             try self.perform(.focus_files);
         } else if (key.matches(Key.enter, .{})) {
             const action = items[@min(selected, items.len - 1)].action orelse return;
             self.menu = null;
+            self.menu_choice = @min(selected, items.len - 1);
             try self.perform(action);
         } else {
             const text = key.text orelse return;
@@ -1382,6 +1665,7 @@ pub const App = struct {
             if (key.matches('q', .{}) or key.matches(Key.escape, .{})) return self.perform(.close_diff);
             if (key.matches('c', .{})) return self.perform(.comment);
             if (key.matches('y', .{})) return self.perform(.copy_comments);
+            if (key.matches(Key.space, .{}) and view.pickable()) return self.perform(.toggle_hunk);
             view.handleKey(key);
             return;
         }
@@ -1404,6 +1688,17 @@ pub const App = struct {
             try self.perform(.request);
         } else if (key.matches('w', .{})) {
             try self.perform(.add_worktree);
+        } else if (key.matches('i', .{}) and self.focus == .graph) {
+            try self.perform(.pick);
+        } else if (key.matches('t', .{}) and self.focus == .graph) {
+            const tagged = if (self.selectedCommit()) |commit| tagOf(commit) != null else false;
+            try self.perform(if (tagged) .push_tag else .tag);
+        } else if (key.matches('b', .{}) and self.focus == .graph) {
+            try self.perform(.go_back);
+        } else if (key.matches('1', .{}) and self.focus == .files) {
+            try self.perform(.keep_mine);
+        } else if (key.matches('2', .{}) and self.focus == .files) {
+            try self.perform(.keep_theirs);
         } else if (key.matches('j', .{}) or key.matches(Key.down, .{})) {
             self.move(1);
         } else if (key.matches('k', .{}) or key.matches(Key.up, .{})) {
@@ -1466,6 +1761,83 @@ pub const App = struct {
                 try self.setFilter("");
             },
             .copy => self.copySelection(),
+            .pick => {
+                const commit = self.selectedCommit() orelse return;
+                if (commit.kind != .commit) return self.setMessage("select a commit first", .{});
+                if (self.merge.active) return self.setMessage("finish or abort the merge first", .{});
+                var input: Input = .{ .kind = .pick };
+                input.setSubject(commit.hash);
+                input.append(commit.subject[0..@min(commit.subject.len, input.buf.len)]);
+                self.input = input;
+            },
+            .tag => {
+                const commit = self.selectedCommit() orelse return;
+                if (commit.kind != .commit) return self.setMessage("select a commit first", .{});
+                var input: Input = .{ .kind = .tag };
+                input.setSubject(commit.hash);
+                self.input = input;
+            },
+            .delete_tag => {
+                const commit = self.selectedCommit() orelse return;
+                const name = tagOf(commit) orelse return self.setMessage("this commit has no tag", .{});
+                var input: Input = .{ .kind = .delete_tag };
+                if (name.len > input.subject_buf.len) return self.setError("tag name too long");
+                input.setSubject(name);
+                self.input = input;
+            },
+            .push_tag => {
+                const commit = self.selectedCommit() orelse return;
+                const name = tagOf(commit) orelse return self.setMessage("this commit has no tag", .{});
+                var name_buf: [256]u8 = undefined;
+                if (name.len > name_buf.len) return self.setError("tag name too long");
+                @memcpy(name_buf[0..name.len], name);
+                self.busy("pushing…");
+                try self.finish(try self.repo.pushTag(self.frame_arena.allocator(), name_buf[0..name.len]), "tag pushed");
+            },
+            .go_back => {
+                const commit = self.selectedCommit() orelse return;
+                if (!self.canGoBack(commit)) return self.setMessage("there is nothing after this commit that could be left behind", .{});
+                var input: Input = .{ .kind = .go_back };
+                input.setSubject(commit.hash);
+                input.append(commit.subject[0..@min(commit.subject.len, input.buf.len)]);
+                self.input = input;
+            },
+            .lost => {
+                _ = self.lost_arena.reset(.retain_capacity);
+                const found = try self.repo.lost(self.lost_arena.allocator(), 30);
+                if (found.len == 0) return self.setMessage("nothing is lost, every commit is on a branch or tag", .{});
+                self.lost = found;
+                self.menu = 0;
+            },
+            .restore => {
+                const entries = self.lost orelse return;
+                self.lost = null;
+                if (self.menu_choice >= entries.len) return;
+                var input: Input = .{ .kind = .branch };
+                input.setSubject(entries[self.menu_choice].hash);
+                input.append("restored");
+                self.input = input;
+            },
+            .file_history => {
+                const path = self.selectedFile() orelse return;
+                var query_buf: [240]u8 = undefined;
+                const query = std.fmt.bufPrint(&query_buf, "file:{s}", .{path}) catch return self.setError("file path too long");
+                self.focus = .graph;
+                try self.setFilter(query);
+                if (self.commits.len == 0) {
+                    try self.setFilter("");
+                    return self.setMessage("no commit has changed this file yet", .{});
+                }
+                self.selected = 0;
+            },
+            .keep_mine, .keep_theirs => {
+                const path = self.selectedFile() orelse return;
+                if (!self.hasConflict(path)) return self.setMessage("this file is not in conflict", .{});
+                var input: Input = .{ .kind = if (action == .keep_mine) .keep_mine else .keep_theirs };
+                if (path.len > input.subject_buf.len) return self.setError("file path too long");
+                input.setSubject(path);
+                self.input = input;
+            },
             .copy_link => {
                 const info = &self.remote_info;
                 if (info.url_len == 0) return;
@@ -1486,6 +1858,7 @@ pub const App = struct {
                 const commit = self.selectedCommit() orelse return;
                 if (commit.kind != .commit) return self.setMessage("select a commit first", .{});
                 if (self.merge.active) return self.setMessage("finish or abort the merge first", .{});
+                if (!self.isOwn(commit.hash)) return self.setMessage("not on your branch, nothing to undo", .{});
                 var input: Input = .{ .kind = .revert };
                 input.setSubject(commit.hash);
                 input.append(commit.subject[0..@min(commit.subject.len, input.buf.len)]);
@@ -1609,8 +1982,12 @@ pub const App = struct {
                 }
                 if (self.merge.active) {
                     var input: Input = .{};
-                    input.append("Merge remote changes into ");
-                    input.append(current.branch orelse "this branch");
+                    if (self.repo.mergeSubject(self.frame_arena.allocator())) |subject| {
+                        input.append(subject[0..@min(subject.len, input.buf.len)]);
+                    } else {
+                        input.append("Merge remote changes into ");
+                        input.append(current.branch orelse "this branch");
+                    }
                     self.input = input;
                     return;
                 }
@@ -1657,6 +2034,13 @@ pub const App = struct {
                     .amend => {
                         if (text.len == 0) return self.setMessage("type a message first", .{});
                         if (try self.movedOn()) return;
+                        const chosen = self.freshLeftOut(self.frame_arena.allocator()) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.Unreadable => return self.setError("the lines you left out could not be read, nothing was committed"),
+                        };
+                        if (self.hasChanges() and chosen.len > 0) {
+                            return self.setMessage("changing the last commit takes whole files, put the left out lines back in first", .{});
+                        }
                         self.busy("saving…");
                         const arena = self.frame_arena.allocator();
                         var paths: ?[]const []const u8 = null;
@@ -1779,6 +2163,40 @@ pub const App = struct {
                         self.askRemote();
                         return;
                     },
+                    .pick => {
+                        self.input = null;
+                        self.busy("copying…");
+                        try self.finish(try self.repo.pick(self.frame_arena.allocator(), input.subject()), "copied as a new commit");
+                        const head: []const u8 = if (self.currentWorktree()) |wt| wt.head else "";
+                        if (self.findCommit(head)) |index| self.selected = index;
+                        return;
+                    },
+                    .tag => {
+                        if (text.len == 0) return self.setMessage("type a name first", .{});
+                        self.busy("tagging…");
+                        const outcome = try self.repo.createTag(self.frame_arena.allocator(), text, input.subject(), null);
+                        if (outcome.ok) self.input = null;
+                        return self.finish(outcome, "tagged, push the tag from more when it is ready");
+                    },
+                    .delete_tag => {
+                        self.input = null;
+                        self.busy("deleting…");
+                        return self.finish(try self.repo.deleteTag(self.frame_arena.allocator(), input.subject()), "tag deleted");
+                    },
+                    .go_back => {
+                        self.input = null;
+                        self.busy("going back…");
+                        try self.finish(try self.repo.moveBack(self.frame_arena.allocator(), input.subject()), "went back, find lost commits brings them back");
+                        const head: []const u8 = if (self.currentWorktree()) |wt| wt.head else "";
+                        if (self.findCommit(head)) |index| self.selected = index;
+                        return;
+                    },
+                    .keep_mine, .keep_theirs => {
+                        self.input = null;
+                        self.busy("settling…");
+                        const side: gitte.conflict.Side = if (input.kind == .keep_mine) .mine else .theirs;
+                        return self.finish(try self.repo.resolveConflict(self.frame_arena.allocator(), input.subject(), side), "conflicts settled in this file");
+                    },
                     .revert => {
                         self.input = null;
                         self.busy("undoing…");
@@ -1815,12 +2233,17 @@ pub const App = struct {
                 self.busy("committing…");
                 const arena = self.frame_arena.allocator();
                 var outcome: git.Outcome = undefined;
-                if (self.skipped_present == 0) {
+                const chosen = self.freshLeftOut(arena) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Unreadable => return self.setError("the lines you left out could not be read, nothing was committed"),
+                };
+                if (self.skipped_present == 0 and chosen.len == 0) {
                     outcome = try self.repo.commitAll(arena, text);
                 } else if (self.merge.active) {
-                    const left_out = try arena.alloc([]const u8, self.skipped.items.len);
-                    for (self.skipped.items, left_out) |path, *slot| slot.* = path;
-                    outcome = try self.repo.commitMerge(arena, text, left_out);
+                    var left_out: std.ArrayList([]const u8) = .empty;
+                    try left_out.appendSlice(arena, self.skipped.items);
+                    for (chosen) |entry| try left_out.append(arena, entry.path);
+                    outcome = try self.repo.commitMerge(arena, text, left_out.items);
                 } else {
                     const changes = try self.repo.changes(arena);
                     var paths: std.ArrayList([]const u8) = .empty;
@@ -1828,7 +2251,11 @@ pub const App = struct {
                         if (!self.isSkipped(file.path)) try paths.append(arena, file.path);
                     }
                     if (paths.items.len == 0) return self.setMessage("every file is left out, include one first", .{});
-                    outcome = try self.repo.commitPaths(arena, text, paths.items);
+                    outcome = try self.repo.commitSelection(arena, text, paths.items, try self.leftOutIds(arena, paths.items));
+                }
+                if (!outcome.ok and std.mem.eql(u8, outcome.text, git.lines_changed)) try self.pruneLeftOut(arena);
+                if (outcome.ok and !self.merge.active) {
+                    if (self.repo.gitDir(arena)) |git_dir| selection.save(arena, self.io, git_dir, &.{}) catch {} else |_| {}
                 }
                 if (outcome.ok) {
                     self.input = null;
@@ -1866,7 +2293,37 @@ pub const App = struct {
             .close_diff => {
                 self.diff_view = null;
                 _ = self.diff_arena.reset(.retain_capacity);
-                if (self.start == .diff) self.quit = true;
+                const changed = self.selection_changed;
+                self.selection_changed = false;
+                if (self.start == .diff) {
+                    self.quit = true;
+                    if (changed) {
+                        const arena = self.frame_arena.allocator();
+                        const git_dir = self.repo.gitDir(arena) catch return;
+                        _ = control.send(arena, self.io, control.directory(arena, git_dir) catch return, .reload) catch 0;
+                    }
+                } else if (changed) {
+                    try self.reload();
+                }
+            },
+            .toggle_hunk => {
+                const view = if (self.diff_view) |*value| value else return;
+                const index = self.hunk_target orelse view.hunkNear() orelse
+                    return self.setMessage("only lines of a changed file can be left out", .{});
+                self.hunk_target = null;
+                const arena = self.diff_arena.allocator();
+                const file = view.diff.files[view.file];
+                if (index >= file.lines.len or file.lines[index].kind != .hunk) return;
+                const git_dir = try self.repo.gitDir(arena);
+                const known = selection.load(arena, self.io, git_dir) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Unreadable => return self.setError("the choice could not be read"),
+                };
+                const next = try selection.toggle(arena, known, file.lines[index].id, file.path);
+                selection.save(arena, self.io, git_dir, next) catch return self.setError("the choice could not be saved");
+                view.left_out = next;
+                self.selection_changed = true;
+                self.setMessage("{s}", .{if (selection.has(next, file.lines[index].id)) "these lines stay out of the next commit" else "these lines are in the next commit again"});
             },
             .comment => {
                 const view = if (self.diff_view) |*value| value else return;
@@ -1875,6 +2332,7 @@ pub const App = struct {
                 self.comment_target = null;
                 self.comment_index = index;
                 self.message_len = 0;
+                self.noteAuthor(view, index);
                 var input: Input = .{ .kind = .comment };
                 if (view.commentFor(index)) |existing| input.append(existing.text[0..@min(existing.text.len, input.buf.len)]);
                 self.input = input;
@@ -2011,12 +2469,18 @@ pub const App = struct {
             }
         else |_|
             &.{};
+        const selectable = target == null and (self.repo.openOperation(arena) catch null) == null;
         self.diff_view = .{
             .diff = try gitte.diff.parse(arena, bytes),
             .title = title,
             .info = info,
             .comments = comments,
             .revision = revision,
+            .selectable = selectable,
+            .left_out = if (selectable) selection.load(arena, self.io, self.repo.gitDir(arena) catch "") catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Unreadable => &.{},
+            } else &.{},
         };
         if (self.diff_view) |*view| view.selectFile(file);
     }
@@ -2055,8 +2519,13 @@ pub const App = struct {
             if (mouse.button != .left or mouse.type != .press) return;
             self.menu = null;
             if (row >= self.layout.menu_top) {
-                if (self.hitAt(col, row)) |action| return self.perform(action);
+                for (self.hits[0..self.hit_count]) |hit| {
+                    if (row < hit.row or row > hit.last_row or col < hit.start or col >= hit.end) continue;
+                    self.menu_choice = hit.choice;
+                    return self.perform(hit.action);
+                }
             }
+            self.lost = null;
             return;
         }
         if (self.diff_view) |*view| {
@@ -2065,6 +2534,10 @@ pub const App = struct {
                 .wheel_down => view.scroll(wheel_step),
                 .left => if (mouse.type == .press) {
                     if (row < self.layout.footer_row) {
+                        if (view.hunkAt(col, row)) |index| {
+                            self.hunk_target = index;
+                            return self.perform(.toggle_hunk);
+                        }
                         if (view.lineAt(col, row)) |index| {
                             self.comment_target = index;
                             return self.perform(.comment);
@@ -2171,6 +2644,7 @@ pub const App = struct {
         const items = self.menuItems();
         if (items.len == 0 or self.input != null) {
             self.menu = null;
+            self.lost = null;
             return;
         }
         const count: u16 = @intCast(items.len);
@@ -2187,7 +2661,7 @@ pub const App = struct {
         while (col < win.width) : (col += 1) {
             sheet.writeCell(col, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = .{ .fg = self.theme.accent(), .bg = bg } });
         }
-        _ = put(sheet, 2, 0, win.width -| 4, " More ", .{ .fg = self.theme.accent(), .bg = bg, .bold = true });
+        _ = put(sheet, 2, 0, win.width -| 4, if (self.lost != null) " Lost commits, pick one to bring it back " else " More ", .{ .fg = self.theme.accent(), .bg = bg, .bold = true });
         const close = " esc close ";
         if (!self.layout.compact and win.width > 30) {
             _ = put(sheet, win.width - 2 - sheet.gwidth(close), 0, win.width, close, .{ .fg = self.theme.faint(), .bg = bg });
@@ -2199,12 +2673,19 @@ pub const App = struct {
             const index: u16 = @intCast(position - first);
             const row = 1 + index * step;
             if (row + step > height) break;
+            if (item.rule) {
+                var rule_col: u16 = 3;
+                while (rule_col + 3 < win.width) : (rule_col += 1) {
+                    sheet.writeCell(rule_col, row + (step - 1) / 2, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = .{ .fg = self.theme.faint(), .bg = bg } });
+                }
+                continue;
+            }
             const active = position == @min(selected, items.len - 1);
             const row_bg: Color = if (active) self.theme.selection(true) else bg;
             if (active) sheet.child(.{ .y_off = row, .width = win.width, .height = step }).fill(.{ .style = .{ .bg = row_bg } });
             const text_row = row + (step - 1) / 2;
             const key_text: []const u8 = if (self.layout.compact) "" else item.key orelse "";
-            const label_x: u16 = if (self.layout.compact) 3 else 8;
+            const label_x: u16 = if (self.layout.compact or self.lost != null) 3 else 8;
             const room = win.width -| (label_x + 2);
             if (key_text.len > 0) _ = put(sheet, 3, text_row, label_x - 1, key_text, .{
                 .fg = self.theme.accent(),
@@ -2217,7 +2698,7 @@ pub const App = struct {
             });
             const action = item.action orelse continue;
             if (self.hit_count >= self.hits.len) continue;
-            self.hits[self.hit_count] = .{ .start = 0, .end = win.width, .row = y + row, .last_row = y + row + step - 1, .action = action };
+            self.hits[self.hit_count] = .{ .choice = position, .start = 0, .end = win.width, .row = y + row, .last_row = y + row + step - 1, .action = action };
             self.hit_count += 1;
         }
     }
@@ -2239,7 +2720,12 @@ pub const App = struct {
         const left_out: u32 = @intCast(@min(self.skipped_present, count));
 
         const body: []const u8 = switch (input.kind) {
-            .commit, .branch, .amend, .stash, .search, .worktree, .comment, .request => input.text(),
+            .commit, .branch, .amend, .stash, .search, .worktree, .comment, .request, .tag => input.text(),
+            .pick => std.fmt.allocPrint(arena, "A new commit on {s} repeats \"{s}\". The original stays where it is.", .{ branch, input.text() }) catch return,
+            .delete_tag => std.fmt.allocPrint(arena, "The tag {s} is deleted on this computer. On the remote it stays.", .{input.subject()}) catch return,
+            .go_back => std.fmt.allocPrint(arena, "{s} goes back to \"{s}\". The commits after it leave the branch; find lost commits brings them back. Your uncommitted changes stay.", .{ branch, input.text() }) catch return,
+            .keep_mine => std.fmt.allocPrint(arena, "Where both sides changed the same lines of {s}, the lines of {s} are kept and the incoming ones are dropped.", .{ input.subject(), branch }) catch return,
+            .keep_theirs => std.fmt.allocPrint(arena, "Where both sides changed the same lines of {s}, the incoming lines are kept and the ones of {s} are dropped.", .{ input.subject(), branch }) catch return,
             .revert => std.fmt.allocPrint(arena, "A new commit takes back \"{s}\". Nothing is deleted from the history.", .{input.text()}) catch return,
             .remove_worktree => if (input.len > 0)
                 std.fmt.allocPrint(arena, "The folder {s} is removed from disk. The branch {s} stays.", .{ std.fs.path.basename(input.subject()), input.text() }) catch return
@@ -2309,6 +2795,11 @@ pub const App = struct {
             else
                 std.fmt.allocPrint(arena, " {d} commits ", .{self.commits.len}) catch return,
             .worktree => " a folder next to this one ",
+            .comment => if (self.blame_len > 0)
+                std.fmt.allocPrint(arena, "{s} ", .{fit(arena, sheet, self.blame_buf[0..self.blame_len], inner -| 4)}) catch return
+            else
+                "",
+            .tag => std.fmt.allocPrint(arena, " on {s} ", .{input.subject()[0..@min(input.subject_len, 7)]}) catch return,
             .branch => if (input.subject_len >= 7)
                 std.fmt.allocPrint(arena, " from {s} ", .{input.subject()[0..7]}) catch return
             else
@@ -2324,7 +2815,7 @@ pub const App = struct {
                 break :title std.fmt.allocPrint(arena, " {s} {s} ", .{ verb, fit(arena, sheet, branch, branch_width) }) catch return;
             },
             .branch => " New branch ",
-            .amend => " Change the last commit ",
+            .amend => if (inner < 26) " Change last commit " else " Change the last commit ",
             .stash => " Set changes aside ",
             .merge_branch => " Merge a branch ",
             .delete_branch => " Delete branch ",
@@ -2334,13 +2825,19 @@ pub const App = struct {
             .abort => " Abort the merge ",
             .search => " Search ",
             .revert => " Undo a commit ",
+            .pick => " Copy a commit ",
+            .tag => " New tag ",
+            .delete_tag => " Delete tag ",
+            .go_back => " Go back to a commit ",
+            .keep_mine => " Keep my lines ",
+            .keep_theirs => " Keep their lines ",
             .request => title: {
                 const target = self.target_buf[0..self.target_len];
                 const long = std.fmt.allocPrint(arena, " New {s} into {s} ", .{ self.remote_info.noun(), target }) catch return;
                 if (sheet.gwidth(long) <= inner) break :title long;
                 break :title std.fmt.allocPrint(arena, " Request into {s} ", .{fit(arena, sheet, target, inner -| 15)}) catch return;
             },
-            .worktree => if (input.subject_len >= 7)
+            .worktree => if (input.subject_len >= 7 and inner >= 28)
                 std.fmt.allocPrint(arena, " New worktree from {s} ", .{input.subject()[0..7]}) catch return
             else
                 " New worktree ",
@@ -2357,7 +2854,7 @@ pub const App = struct {
         const summary_x = width -| (2 + summary_width);
         if (summary_width > 0 and summary_x > title_end) {
             _ = put(sheet, summary_x, 0, width, summary, .{ .fg = self.theme.muted(), .bg = bg });
-        } else if (roomy and (input.kind == .commit or input.kind == .amend or input.kind == .search)) {
+        } else if (roomy and (input.kind == .commit or input.kind == .amend or input.kind == .search or input.kind == .comment)) {
             _ = put(sheet, 2, 1, inner, fit(arena, sheet, summary, inner), .{ .fg = self.theme.muted(), .bg = bg });
         }
 
@@ -2367,11 +2864,12 @@ pub const App = struct {
         if (asks) sheet.child(.{ .x_off = 2, .y_off = line, .width = inner, .height = field_rows }).fill(.{ .style = .{ .bg = field_bg } });
         if (asks and input.len == 0) {
             const placeholder: []const u8 = switch (input.kind) {
-                .branch => "Name, for example fix/login",
+                .branch => if (room < 27) "Name, like fix/login" else "Name, for example fix/login",
+                .tag => if (room < 24) "Name, like v1.2.0" else "Name, for example v1.2.0",
                 .stash => "Name, optional",
-                .search => "Message, author, branch or commit id",
-                .comment => "What should change here?",
-                .worktree => "Branch, for example fix/login",
+                .search => if (room < 36) "Message or author" else "Message, author, branch or commit id",
+                .comment => if (room < 24) "What should change?" else "What should change here?",
+                .worktree => if (room < 29) "Branch name" else "Branch, for example fix/login",
                 .request => "Title",
                 else => "What did you change?",
             };
@@ -2602,11 +3100,9 @@ pub const App = struct {
                 list.append(arena, .{ .label = "close", .action = .close_diff }) catch return &.{};
                 return list.items;
             }
-            list.appendSlice(arena, &.{
-                .{ .key = "↑ ↓", .label = "scroll" },
-                .{ .key = "← →", .label = "previous and next file" },
-                .{ .key = "c", .label = "comment", .action = .comment },
-            }) catch return &.{};
+            list.append(arena, .{ .key = "← →", .label = "previous and next file" }) catch return &.{};
+            if (view.pickable() and total == 0) list.append(arena, .{ .key = "space", .label = "lines in or out", .action = .toggle_hunk }) catch return &.{};
+            list.append(arena, .{ .key = "c", .label = "comment", .action = .comment }) catch return &.{};
             if (total > 0) list.append(arena, .{
                 .key = "y",
                 .label = std.fmt.allocPrint(arena, "copy {d} {s}", .{ total, if (total == 1) "comment" else "comments" }) catch return &.{},
@@ -2618,12 +3114,7 @@ pub const App = struct {
 
         const arena = self.frame_arena.allocator();
         var hints: std.ArrayList(Hint) = .empty;
-        const write: ?Hint = if (self.hasChanges() or self.merge.active)
-            .{ .key = "c", .label = "commit", .action = .commit }
-        else if (self.canPush())
-            .{ .key = "p", .label = "push", .action = .push }
-        else
-            null;
+        const write = self.primaryWrite();
 
         if (self.focus == .sidebar) {
             hints.appendSlice(arena, if (compact) &.{
@@ -2632,7 +3123,8 @@ pub const App = struct {
                 .{ .label = "more", .action = .more },
             } else &.{.{ .key = "enter", .label = "go to commit", .action = .activate }}) catch return &.{};
             if (!compact) {
-                hints.appendSlice(arena, self.branchActions()) catch return &.{};
+                const actions = self.branchActions();
+                if (actions.len > 0) hints.append(arena, actions[0]) catch return &.{};
                 hints.appendSlice(arena, &.{
                     .{ .key = ".", .label = "more", .action = .more },
                     .{ .key = "esc", .label = "close", .action = .toggle_focus },
@@ -2657,32 +3149,20 @@ pub const App = struct {
             hints.append(arena, if (self.merge.active)
                 .{ .label = "abort", .action = .abort_merge }
             else
-                .{ .label = "pull", .action = .pull }) catch return &.{};
-            hints.append(arena, .{ .label = "branches", .action = .toggle_focus }) catch return &.{};
+                .{ .label = "branches", .action = .toggle_focus }) catch return &.{};
             hints.append(arena, .{ .label = "more", .action = .more }) catch return &.{};
             return hints.items;
         }
 
         if (self.focus == .files) {
             hints.append(arena, .{ .key = "enter", .label = "open file", .action = .activate }) catch return &.{};
-            if (self.picking()) hints.appendSlice(arena, &.{
-                .{ .key = "space", .label = "in or out", .action = .toggle_file },
-                .{ .key = "x", .label = "discard", .action = .discard },
-            }) catch return &.{};
-            hints.append(arena, .{ .key = "←", .label = "back", .action = .toggle_focus }) catch return &.{};
+            if (self.picking()) hints.append(arena, .{ .key = "space", .label = "in or out", .action = .toggle_file }) catch return &.{};
         } else {
             hints.append(arena, .{ .key = "enter", .label = "open diff", .action = .activate }) catch return &.{};
-            if (self.filesAvailable()) hints.append(arena, .{ .key = "→", .label = "files", .action = .focus_files }) catch return &.{};
-            if (self.layout.detail_width > 0) hints.appendSlice(arena, self.rowActions()) catch return &.{};
         }
-        if (self.hasChanges() or self.merge.active) hints.append(arena, .{ .key = "c", .label = "commit", .action = .commit }) catch return &.{};
-        if (self.merge.active) {
-            hints.append(arena, .{ .key = "a", .label = "abort merge", .action = .abort_merge }) catch return &.{};
-        } else {
-            if (self.canPush()) hints.append(arena, .{ .key = "p", .label = "push", .action = .push }) catch return &.{};
-            hints.append(arena, .{ .key = "u", .label = "pull", .action = .pull }) catch return &.{};
-        }
-        if (self.focus == .graph) hints.append(arena, .{ .key = "tab", .label = "branches", .action = .toggle_focus }) catch return &.{};
+        if (write) |hint| hints.append(arena, hint) catch return &.{};
+        if (self.merge.active) hints.append(arena, .{ .key = "a", .label = "abort merge", .action = .abort_merge }) catch return &.{};
+        if (self.focus == .graph and !self.merge.active) hints.append(arena, .{ .key = "tab", .label = "branches", .action = .toggle_focus }) catch return &.{};
         hints.append(arena, .{ .key = ".", .label = "more", .action = .more }) catch return &.{};
         return hints.items;
     }
@@ -2737,8 +3217,22 @@ pub const App = struct {
         const text = self.message();
         if (text.len == 0) return;
         const room = bar.width -| 2;
-        const shown = fit(self.frame_arena.allocator(), bar, text, room);
-        _ = put(win, 1 + (room -| bar.gwidth(shown)) / 2, if (row == 0) top - 1 else top, room, shown, .{
+        const line: u16 = if (row == 0) top - 1 else top;
+        var rest = text;
+        if (bar.gwidth(text) > room and line > 2) {
+            const end = ui.wrapEnd(bar, text, room);
+            ui.fillRow(win, line - 1, .{});
+            const head = std.mem.trimEnd(u8, text[0..end], " ");
+            _ = put(win, 1 + (room -| bar.gwidth(head)) / 2, line - 1, room, head, .{
+                .fg = if (self.message_error) self.theme.negative() else self.theme.muted(),
+                .bg = bg,
+                .bold = self.message_error,
+            });
+            rest = text[end..];
+            ui.fillRow(win, line, .{});
+        }
+        const shown = fit(self.frame_arena.allocator(), bar, rest, room);
+        _ = put(win, 1 + (room -| bar.gwidth(shown)) / 2, line, room, shown, .{
             .fg = if (self.message_error) self.theme.negative() else self.theme.muted(),
             .bg = bg,
             .bold = self.message_error,
@@ -3269,7 +3763,7 @@ pub const App = struct {
             } else if (skipped) {
                 _ = put(win, 1, y, width, "○", .{ .fg = self.theme.faint(), .bg = bg });
             } else {
-                _ = put(win, 1, y, width, "✓", .{ .fg = self.theme.positive(), .bg = bg });
+                _ = put(win, 1, y, width, if (self.partly(file.path)) "◐" else "✓", .{ .fg = self.theme.positive(), .bg = bg });
             }
             const room = width -| 2;
             _ = put(win, 3, y, room, fit(arena, win, tailFit(win, file.path, room), room), .{
@@ -3488,7 +3982,7 @@ pub const App = struct {
             if (marked and self.hasConflict(file.path)) {
                 _ = put(win, x, y, 2, "!", .{ .fg = self.theme.negative(), .bg = bg, .bold = true });
             } else if (marked) {
-                _ = put(win, x, y, 2, if (skipped) "○" else "✓", .{
+                _ = put(win, x, y, 2, if (skipped) "○" else if (pick and self.partly(file.path)) "◐" else "✓", .{
                     .fg = if (skipped) self.theme.faint() else self.theme.positive(),
                     .bg = bg,
                 });
@@ -3547,6 +4041,8 @@ fn testApp(vx: *vaxis.Vaxis, width: u16, height: u16) !App {
         .data_arena = .init(allocator),
         .frame_arena = .init(allocator),
         .details_arena = .init(allocator),
+        .lost_arena = .init(allocator),
+        .history_arena = .init(allocator),
         .diff_arena = .init(allocator),
         .filter_arena = .init(allocator),
         .repo = .{ .root = "/shop", .io = std.testing.io },
@@ -3723,4 +4219,430 @@ test "five lanes fit a phone by skipping gaps on both rows" {
     app.drawLanesBelow(win, 1, 1, 6, row, .default);
     _ = try findText(win, 0, "││││●");
     _ = try findText(win, 1, "│││││");
+}
+
+const test_c1 = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+const test_c2 = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+const test_c3 = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+const test_c4 = "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4";
+
+const test_history = [_]git.Commit{
+    .{ .hash = test_c4, .parents = &.{test_c1}, .author = "Grace", .age = "1 hour", .refs = &.{.{ .kind = .local, .name = "feature/search" }}, .subject = "feat: search" },
+    .{ .hash = test_c3, .parents = &.{test_c2}, .author = "Ada", .age = "2 hours", .refs = &.{.{ .kind = .head, .name = "main", .head = true }}, .subject = "fix: total" },
+    .{ .hash = test_c2, .parents = &.{test_c1}, .author = "Ada", .age = "3 hours", .refs = &.{.{ .kind = .tag, .name = "v1.0.0" }}, .subject = "feat: tax" },
+    .{ .hash = test_c1, .parents = &.{}, .author = "Ada", .age = "4 hours", .refs = &.{}, .subject = "feat: cart" },
+};
+
+fn withHistory(app: *App, status: git.Status) !void {
+    const arena = app.data_arena.allocator();
+    const worktrees = try arena.alloc(git.Worktree, 1);
+    worktrees[0] = .{ .path = "/shop", .branch = "main", .head = test_c3, .status = status };
+    app.worktrees = worktrees;
+    app.own = .empty;
+    const history = try app.withChanges(arena, &test_history);
+    app.commits = history;
+    app.all_commits = history;
+    const nodes = try arena.alloc(graph.Node, history.len);
+    for (history, nodes) |commit, *node| node.* = .{ .hash = commit.hash, .parents = commit.parents };
+    app.lanes = try graph.layout(arena, nodes);
+    app.all_lanes = app.lanes;
+    try app.markOwn(arena);
+}
+
+fn labelsOf(items: []const Hint, wanted: []const u8) bool {
+    for (items) |item| {
+        if (std.mem.find(u8, item.label, wanted) != null) return true;
+    }
+    return false;
+}
+
+test "the footer shows at most four actions at every width and in every focus" {
+    for ([_]u16{ 27, 45, 80, 120, 200 }) |width| {
+        var vx: vaxis.Vaxis = undefined;
+        var app = try testApp(&vx, width, 24);
+        defer vx.screen.deinit(std.testing.allocator);
+        defer app.deinit();
+        try withHistory(&app, .{ .changes = 3, .ahead = 2, .upstream = true });
+        for ([_]Focus{ .graph, .files, .sidebar }) |focus| {
+            app.focus = focus;
+            for (0..app.commits.len) |row| {
+                app.selected = row;
+                app.draw();
+                try std.testing.expect(app.footerHints(width).len <= 4);
+            }
+        }
+        app.focus = .graph;
+        app.merge = .{ .active = true };
+        app.draw();
+        try std.testing.expect(app.footerHints(width).len <= 4);
+    }
+}
+
+test "the footer offers the one write action that is due" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 120, 24);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+
+    try withHistory(&app, .{ .changes = 2, .ahead = 1, .behind = 1, .upstream = true });
+    try std.testing.expectEqual(Action.commit, app.primaryWrite().?.action.?);
+    try withHistory(&app, .{ .ahead = 1, .behind = 1, .upstream = true });
+    try std.testing.expectEqual(Action.pull, app.primaryWrite().?.action.?);
+    try std.testing.expect(!labelsOf(app.menuItems(), "push"));
+    try withHistory(&app, .{ .ahead = 1, .upstream = true });
+    try std.testing.expectEqual(Action.push, app.primaryWrite().?.action.?);
+    try withHistory(&app, .{ .behind = 1, .upstream = true });
+    try std.testing.expectEqual(Action.pull, app.primaryWrite().?.action.?);
+    try withHistory(&app, .{ .upstream = true });
+    try std.testing.expectEqual(null, app.primaryWrite());
+}
+
+test "more lists only what fits the selected commit" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 120, 24);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    try withHistory(&app, .{ .ahead = 2, .upstream = true });
+    app.draw();
+
+    app.selected = 0;
+    var items = app.menuItems();
+    try std.testing.expect(labelsOf(items, "copy this commit to main"));
+    try std.testing.expect(!labelsOf(items, "undo this commit"));
+    try std.testing.expect(!labelsOf(items, "back to this commit"));
+    try std.testing.expect(!labelsOf(items, "find lost commits"));
+
+    app.selected = 1;
+    items = app.menuItems();
+    try std.testing.expect(labelsOf(items, "undo this commit"));
+    try std.testing.expect(labelsOf(items, "tag this commit"));
+    try std.testing.expect(labelsOf(items, "find lost commits"));
+    try std.testing.expect(!labelsOf(items, "copy this commit to"));
+    try std.testing.expect(!labelsOf(items, "back to this commit"));
+
+    app.selected = 2;
+    items = app.menuItems();
+    try std.testing.expect(labelsOf(items, "push the tag v1.0.0"));
+    try std.testing.expect(labelsOf(items, "delete the tag v1.0.0"));
+    try std.testing.expect(!labelsOf(items, "tag this commit"));
+    try std.testing.expect(labelsOf(items, "move main back to this commit"));
+    var rules: usize = 0;
+    for (items) |item| {
+        if (item.rule) rules += 1;
+    }
+    try std.testing.expectEqual(1, rules);
+
+    try withHistory(&app, .{ .upstream = true });
+    try std.testing.expect(!labelsOf(app.menuItems(), "back to this commit"));
+    try withHistory(&app, .{ .ahead = 2, .upstream = true });
+    app.merge = .{ .active = true };
+    app.selected = 0;
+    try std.testing.expect(!labelsOf(app.menuItems(), "copy this commit to"));
+}
+
+test "the more list skips its dividing line and opens the chosen dialog" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 120, 24);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    try withHistory(&app, .{ .ahead = 2, .upstream = true });
+    app.selected = 2;
+    app.draw();
+
+    const items = app.menuItems();
+    var rule: usize = 0;
+    for (items, 0..) |item, index| {
+        if (item.rule) rule = index;
+    }
+    app.menu = rule - 1;
+    try app.handleMenu(.{ .codepoint = Key.down }, rule - 1);
+    try std.testing.expectEqual(rule + 1, app.menu.?);
+    try app.handleMenu(.{ .codepoint = Key.up }, rule + 1);
+    try std.testing.expectEqual(rule - 1, app.menu.?);
+
+    try app.perform(.go_back);
+    try std.testing.expectEqual(Input.Kind.go_back, app.input.?.kind);
+    try std.testing.expect(app.input.?.destructive());
+    try std.testing.expectEqualStrings(test_c2, app.input.?.subject());
+    app.draw();
+    _ = try findText(vx.window(), 23, "Go back");
+    app.input = null;
+
+    try app.perform(.delete_tag);
+    try std.testing.expectEqualStrings("v1.0.0", app.input.?.subject());
+    try std.testing.expect(app.input.?.destructive());
+    app.input = null;
+
+    app.selected = 0;
+    try app.perform(.pick);
+    try std.testing.expectEqual(Input.Kind.pick, app.input.?.kind);
+    try std.testing.expectEqualStrings(test_c4, app.input.?.subject());
+    app.input = null;
+    try app.perform(.tag);
+    try std.testing.expectEqual(Input.Kind.tag, app.input.?.kind);
+    try std.testing.expect(app.input.?.asks());
+}
+
+test "lost commits open as a list and the chosen one becomes a branch dialog" {
+    for ([_]u16{ 27, 120 }) |width| {
+        var vx: vaxis.Vaxis = undefined;
+        var app = try testApp(&vx, width, 24);
+        defer vx.screen.deinit(std.testing.allocator);
+        defer app.deinit();
+        try withHistory(&app, .{ .upstream = true });
+        app.lost = &.{
+            .{ .hash = test_c4, .subject = "feat: search", .age = "1 hour", .how = "reset" },
+            .{ .hash = test_c2, .subject = "feat: tax", .age = "3 hours", .how = "commit" },
+        };
+        app.menu = 0;
+        app.draw();
+        const win = vx.window();
+        _ = try findText(win, app.layout.menu_top, "Lost commits");
+        var row: u16 = app.layout.menu_top;
+        while (row < 24) : (row += 1) {
+            if (findTextQuiet(win, row, "c2c2c2c")) |_| break else |_| {}
+        }
+        try std.testing.expect(row < 24);
+        try app.handleMouse(.{ .col = 5, .row = @intCast(row), .button = .left, .mods = .{}, .type = .press });
+        try std.testing.expectEqual(null, app.lost);
+        try std.testing.expectEqual(Input.Kind.branch, app.input.?.kind);
+        try std.testing.expectEqualStrings(test_c2, app.input.?.subject());
+        try std.testing.expectEqualStrings("restored", app.input.?.text());
+    }
+}
+
+test "a search for file: shows the commits of that file's history" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 120, 24);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    try withHistory(&app, .{ .upstream = true });
+
+    try std.testing.expectEqualStrings("src/cart.ts", App.historyOf("file:src/cart.ts").?);
+    try std.testing.expectEqualStrings("a b.txt", App.historyOf("file: a b.txt ").?);
+    try std.testing.expectEqual(null, App.historyOf("file:"));
+    try std.testing.expectEqual(null, App.historyOf("cart"));
+
+    const path = "src/cart.ts";
+    @memcpy(app.history_path_buf[0..path.len], path);
+    app.history_path_len = path.len;
+    app.history = &.{ test_c3, test_c1 };
+    try app.setFilter("file:src/cart.ts");
+    try std.testing.expectEqual(2, app.commits.len);
+    try std.testing.expectEqualStrings(test_c3, app.commits[0].hash);
+    try std.testing.expect(app.inHistory(test_c1) and !app.inHistory(test_c2));
+    try std.testing.expectEqualStrings(test_c1, app.commits[1].hash);
+    app.draw();
+    _ = try findText(vx.window(), 0, "file:src/cart.ts ✕");
+    try app.setFilter("");
+    try std.testing.expectEqual(4, app.commits.len);
+}
+
+const test_patch =
+    "diff --git a/src/cart.ts b/src/cart.ts\n" ++
+    "index 1111111..2222222 100644\n" ++
+    "--- a/src/cart.ts\n" ++
+    "+++ b/src/cart.ts\n" ++
+    "@@ -1,2 +1,3 @@\n" ++
+    " first\n" ++
+    "+added at the top\n" ++
+    " second\n" ++
+    "@@ -20,3 +21,3 @@\n" ++
+    " before\n" ++
+    "-old\n" ++
+    "+new\n" ++
+    " after\n" ++
+    "diff --git a/new.ts b/new.ts\n" ++
+    "new file mode 100644\n" ++
+    "--- /dev/null\n" ++
+    "+++ b/new.ts\n" ++
+    "@@ -0,0 +1 @@\n" ++
+    "+fresh\n";
+
+test "a tap on the head of a block of lines offers it only for changed files of the working folder" {
+    for ([_]u16{ 27, 45, 120 }) |width| {
+        var vx: vaxis.Vaxis = undefined;
+        var app = try testApp(&vx, width, 24);
+        defer vx.screen.deinit(std.testing.allocator);
+        defer app.deinit();
+        const arena = app.diff_arena.allocator();
+        const parsed = try gitte.diff.parse(arena, test_patch);
+        const second = parsed.files[0].lines[4];
+        try std.testing.expectEqual(gitte.diff.Kind.hunk, second.kind);
+
+        app.diff_view = .{
+            .diff = parsed,
+            .title = "uncommitted changes",
+            .selectable = true,
+            .left_out = &.{.{ .id = second.id, .path = "src/cart.ts" }},
+        };
+        app.draw();
+        const view = &app.diff_view.?;
+        const win = vx.window();
+        _ = try findText(win, 1, "✓");
+        _ = try findText(win, 5, "○");
+        if (width >= 45) _ = try findText(win, 5, "left out");
+        try std.testing.expectEqual(0, view.hunkAt(2, 1).?);
+        try std.testing.expectEqual(4, view.hunkAt(2, 5).?);
+        try std.testing.expectEqual(null, view.hunkAt(2, 2));
+        try std.testing.expect(view.leftOut(4) and !view.leftOut(0));
+        try std.testing.expectEqual(0, view.hunkNear().?);
+        view.top = 6;
+        try std.testing.expectEqual(4, view.hunkNear().?);
+
+        view.selectFile(1);
+        try std.testing.expect(!view.pickable());
+        try std.testing.expectEqual(null, view.hunkNear());
+        view.selectFile(0);
+        view.selectable = false;
+        app.draw();
+        try std.testing.expectEqual(null, view.hunkAt(2, 1));
+        try std.testing.expectError(error.MissingText, findTextQuiet(win, 1, "✓"));
+    }
+}
+
+fn findTextQuiet(win: Window, row: u16, text: []const u8) !u16 {
+    var col: u16 = 0;
+    outer: while (col < win.width) : (col += 1) {
+        var offset: u16 = 0;
+        var it: std.unicode.Utf8Iterator = .{ .bytes = text, .i = 0 };
+        while (it.nextCodepointSlice()) |glyph| {
+            const cell = win.readCell(col + offset, row) orelse break :outer;
+            if (!std.mem.eql(u8, cell.char.grapheme, glyph)) continue :outer;
+            offset += cell.char.width;
+        }
+        return col;
+    }
+    return error.MissingText;
+}
+
+test "files with lines left out carry their own mark and conflicts offer both sides" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 120, 24);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    try withHistory(&app, .{ .changes = 2, .upstream = true });
+    app.left_out = &.{.{ .id = 7, .path = "src/cart.ts" }};
+    try std.testing.expect(app.partly("src/cart.ts"));
+    try std.testing.expect(!app.partly("README.md"));
+
+    app.details = .{ .author = "", .email = "", .date = "", .message = "", .files = &.{
+        .{ .added = 1, .deleted = 0, .path = "src/cart.ts" },
+        .{ .added = 1, .deleted = 1, .path = "README.md" },
+    } };
+    app.focus = .files;
+    app.merge = .{ .active = true, .conflicts = &.{"src/cart.ts"} };
+    app.file_selected = 0;
+    var items = app.menuItems();
+    try std.testing.expect(labelsOf(items, "keep my lines"));
+    try std.testing.expect(labelsOf(items, "keep their lines"));
+    try std.testing.expect(labelsOf(items, "history of this file"));
+    for (items) |item| try std.testing.expect(!item.rule);
+    app.file_selected = 1;
+    items = app.menuItems();
+    try std.testing.expect(!labelsOf(items, "keep my lines"));
+
+    app.file_selected = 0;
+    try app.perform(.keep_theirs);
+    try std.testing.expectEqual(Input.Kind.keep_theirs, app.input.?.kind);
+    try std.testing.expectEqualStrings("src/cart.ts", app.input.?.subject());
+    try std.testing.expect(app.input.?.destructive());
+}
+
+test "a more list that got shorter while open does not break the way up" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 120, 24);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    try withHistory(&app, .{ .ahead = 2, .upstream = true });
+    app.selected = 2;
+    app.draw();
+    const count = app.menuItems().len;
+    app.menu = count + 20;
+    try app.handleMenu(.{ .codepoint = Key.up }, count + 20);
+    try std.testing.expect(app.menu.? < count);
+    app.menu = count + 20;
+    try app.handleMenu(.{ .codepoint = Key.down }, count + 20);
+    try std.testing.expect(app.menu.? < count + 21);
+}
+
+test "every key the more list shows also works with the list closed" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 120, 24);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    try withHistory(&app, .{ .ahead = 2, .upstream = true });
+    app.draw();
+
+    app.selected = 0;
+    try app.handleKey(.{ .codepoint = 'i', .text = "i" });
+    try std.testing.expectEqual(Input.Kind.pick, app.input.?.kind);
+    app.input = null;
+    app.selected = 1;
+    try app.handleKey(.{ .codepoint = 't', .text = "t" });
+    try std.testing.expectEqual(Input.Kind.tag, app.input.?.kind);
+    app.input = null;
+    app.selected = 3;
+    try app.handleKey(.{ .codepoint = 'b', .text = "b" });
+    try std.testing.expectEqual(Input.Kind.go_back, app.input.?.kind);
+    app.input = null;
+
+    for (0..app.commits.len) |row| {
+        app.selected = row;
+        for (app.menuItems()) |item| {
+            const shown = item.key orelse continue;
+            try std.testing.expect(!std.mem.eql(u8, shown, "l") and !std.mem.eql(u8, shown, "h") and !std.mem.eql(u8, shown, "d"));
+        }
+    }
+}
+
+test "the more list speaks in whole words and offers a pull only when there is one" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 120, 24);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    try withHistory(&app, .{ .ahead = 2, .upstream = true });
+    app.draw();
+
+    app.selected = 0;
+    var items = app.menuItems();
+    try std.testing.expect(labelsOf(items, "switch to feature/search"));
+    try std.testing.expect(labelsOf(items, "merge feature/search into main"));
+    try std.testing.expect(labelsOf(items, "delete the branch feature/search"));
+    try std.testing.expect(labelsOf(items, "new worktree from here"));
+    try std.testing.expect(!labelsOf(items, "pull from the remote"));
+    try std.testing.expect(items.len <= 12);
+
+    app.selected = 3;
+    try std.testing.expect(!labelsOf(app.menuItems(), "worktree"));
+
+    try withHistory(&app, .{ .changes = 1, .behind = 2, .upstream = true });
+    app.selected = 0;
+    items = app.menuItems();
+    try std.testing.expect(labelsOf(items, "pull from the remote"));
+    try std.testing.expect(labelsOf(items, "set the changes aside"));
+}
+
+test "going back is offered only over commits that are not pushed, undoing only on the own branch" {
+    var vx: vaxis.Vaxis = undefined;
+    var app = try testApp(&vx, 120, 24);
+    defer vx.screen.deinit(std.testing.allocator);
+    defer app.deinit();
+    try withHistory(&app, .{ .ahead = 1, .upstream = true });
+    app.draw();
+
+    var offered: usize = 0;
+    var held_back: usize = 0;
+    for (app.commits, 0..) |commit, row| {
+        if (commit.kind != .commit or !app.isOwn(commit.hash)) continue;
+        app.selected = row;
+        if (labelsOf(app.menuItems(), "back to this commit")) offered += 1 else held_back += 1;
+    }
+    try std.testing.expectEqual(1, offered);
+    try std.testing.expect(held_back >= 2);
+
+    app.selected = 0;
+    try std.testing.expect(!app.isOwn(app.commits[0].hash));
+    try app.handleKey(.{ .codepoint = 'v', .text = "v" });
+    try std.testing.expect(app.input == null);
 }

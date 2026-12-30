@@ -23,7 +23,7 @@ Use `git` instead for history rewriting, tags, blame, cherry-picks, remotes and 
 - Never start the interface (`gitte` without a command) yourself. It is for the person.
 - Use `-C PATH` to work in another repository instead of changing directory.
 - Paths are relative to the root of the repository, as `gitte status` prints them.
-- `gitte discard` cannot be undone and `gitte delete` removes a branch. Run them only when the person asked for it.
+- `gitte discard` cannot be undone, `gitte delete` removes a branch, `gitte reset` moves a branch back and `gitte tag push` publishes a tag. Run them only when the person asked for it.
 - Run `gitte COMMAND --help` when you need the exact options. Do not guess flags.
 
 ## Read
@@ -33,6 +33,10 @@ Use `git` instead for history rewriting, tags, blame, cherry-picks, remotes and 
 | `gitte status --json` | Branch, head, distance to the remote, stashes, merge state, conflicts and changes |
 | `gitte log -n 20 --json` | The newest commits of all branches |
 | `gitte log --search "TEXT" --json` | Commits with TEXT in the message, the author or a branch name, or whose id starts with TEXT |
+| `gitte log --file PATH --json` | Commits that changed this file |
+| `gitte blame FILE -L FIRST,LAST --json` | For each of these lines the commit, author and day that changed it last; `--at REVISION` for an older version |
+| `gitte tag --json` | The tags, newest first |
+| `gitte lost --json` | Commits that no branch or tag contains any more, for example after a `gitte reset` |
 | `gitte branches --json` | Worktrees, local branches and branches that exist only on the remote |
 | `gitte diff --json` | Changed files with added and deleted lines; without `--json` the patch |
 | `gitte diff REVISION` | The patch of a commit or a range such as `main..feature` |
@@ -60,16 +64,20 @@ Start with `gitte status --json`. It answers most questions in one call.
 | `gitte stash apply [INDEX\|HASH] --json` | Bring a stash back and remove it; name it by the hash from the list when there is more than one |
 | `gitte abort --json` | Abort a merge that stopped at conflicts |
 | `gitte revert REVISION --json` | Undo a commit with a new commit; fails and changes nothing when later commits touched the same lines |
+| `gitte pick REVISION --json` | Copy a commit of another branch onto the current one; fails and changes nothing when it does not fit without conflicts |
+| `gitte reset REVISION --json` | Move the branch back to an earlier commit of its own history; uncommitted changes stay, refused when a commit after it is already pushed |
+| `gitte tag NAME [REVISION] [-m "TEXT"] --json` | Create a tag, on the current commit without `REVISION` |
+| `gitte tag push NAME --json`, `gitte tag delete NAME --json` | Publish a tag, or delete it locally |
 | `gitte worktree add BRANCH [PATH] --json` | Open a branch in a second folder next to the repository; the result has its `path` |
 | `gitte worktree remove PATH\|BRANCH --json` | Remove that folder, the branch stays; refused while it has uncommitted changes |
 
-To take back a commit that is already pushed, use `gitte revert`. Use a worktree when you need a second branch checked out without disturbing the files the person is working on, and work in it with `-C PATH`.
+To take back a commit that is already pushed, use `gitte revert`; `gitte reset` is only for commits that are not pushed. A commit left behind by a reset shows up in `gitte lost --json`, and `gitte switch -c NAME HASH --json` brings it back as a branch. Use a worktree when you need a second branch checked out without disturbing the files the person is working on, and work in it with `-C PATH`.
 
-There is no staging step: name the files in `gitte commit` when only some of them belong in the commit. Hooks and signing apply as in the shell, and no editor is started.
+There is no staging step: name the files in `gitte commit` when only some of them belong in the commit. The person can leave blocks of lines out of the next commit in the interface. A `gitte commit` without paths respects that: the result has `left_out` with the number of blocks that stayed uncommitted, so do not report those lines as committed. With paths the named files are committed whole. Hooks and signing apply as in the shell, and no editor is started.
 
 ## Conflicts
 
-When a pull or merge stops, `gitte status --json` has `"merging": true` and lists the files under `conflicts`. Resolve the markers in those files, check that `conflicts` is empty, then finish with `gitte commit -m "MESSAGE" --json`. Use `gitte abort --json` to go back to the state before.
+When a pull or merge stops, `gitte status --json` has `"merging": true` and lists the files under `conflicts`. Resolve the markers in those files, check that `conflicts` is empty, then finish with `gitte commit -m "MESSAGE" --json`. When one side should win in a file as a whole, `gitte resolve FILE... --mine --json` or `--theirs` does it: only the conflicting places are decided, what the merge combined on its own stays. Choose a side only when the person said which one, or when it is certain that the other side's lines are not needed. Use `gitte abort --json` to go back to the state before.
 
 ## Show the person
 

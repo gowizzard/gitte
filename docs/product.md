@@ -35,6 +35,7 @@ Tried on 2026-12-26 with the demo data from `scripts/demo.sh` in Rex panes at 17
 - **keifu** comes closest to the goal: graph, tappable hints in the status line, labels combined as `main ↔ origin +1`. The smallest width shown is 54 columns, and it loads at most 500 commits.
 - **GitKraken** shows the uncommitted changes as the top row of the graph and a stash as a single node.
 - No tool mentions or tests a width below 54 columns, and none can undo changes to the working directory.
+- Compared again on 2026-12-30 by features, from documentation and not hands-on: lazygit, gitui, Fork and GitKraken stage single hunks or lines and offer both sides of a conflict; all of them copy commits and create tags; tig, Fork and GitKraken show the history and the last author of a file; lazygit has the reflog and interactive rebase.
 
 What follows for `gitte`:
 
@@ -47,14 +48,14 @@ What follows for `gitte`:
 
 Decision with Jonas Kwiedor, 2026-12-27: Gitte may be able to do a lot, but must never look overloaded. For every new action this means:
 
-- The footer stays as it is. It shows the actions for the selected row that are needed all the time, and one entry `more`.
-- Everything else goes into the `more` list (`.`). It only lists what fits the selected row, in plain words, with its key next to it. Nobody has to learn a key to reach an action, and by touch every action is one tap on `more` and one on the entry.
+- The footer shows at most four entries at every width: opening the selected row, the one write action that is due (commit, else push, else pull), the branch list, and `more`. Since 2026-12-30; before that it had grown to ten entries on a wide screen. A test in `src/app.zig` holds the limit.
+- Everything else goes into the `more` list (`.`). It only lists what fits the selected row, in plain words, with its key next to it, and one line separates the actions of the row from those of the repository. There is no second level. Nobody has to learn a key to reach an action, and by touch every action is one tap on `more` and one on the entry.
 - A new action gets no permanent place on the screen. Information such as the search text appears only while it applies.
 
 ## Order
 
 1. Remote status on the branch through the HTTP API of GitLab and GitHub. Exists since 2026-12-27 for the current branch. Since 2026-12-28 a merge or pull request can be opened for the branch, as one entry under `more`. Open: the status of other branches in the branch list, and a pull request from a fork.
-2. Writing Git actions. Since 2026-12-27 also undoing a commit (revert) and creating and removing worktrees. As of 2026-12-26 there are commit with selection of individual files, amend the last commit, push, fetch, pull and merge with conflict display, switch, create, merge and delete branches, stash, and discard. Deliberately not planned (decision with Jonas Kwiedor, 2026-12-26): rebase with reordering, cherry-pick, creating tags, bisect, submodules, selection of individual lines.
+2. Writing Git actions. Since 2026-12-27 also undoing a commit (revert) and creating and removing worktrees. As of 2026-12-26 there are commit with selection of individual files, amend the last commit, push, fetch, pull and merge with conflict display, switch, create, merge and delete branches, stash, and discard. Since 2026-12-30 also leaving blocks of lines out of a commit, keeping one side of a conflict, copying a commit to the current branch, tags, the history and last author of a file, and going back to an earlier commit with a list of the commits left behind, see `docs/decisions/2026-12-30-everyday-gaps.md`. Deliberately not planned: rebase with reordering, bisect, submodules, choosing single lines instead of blocks. The new code was audited by several reviewers who checked each other, see [the audit of 2026-12-30](audits/2026-12-30-everyday-gaps.md). The interface was gone through again on the same day, see [the review of the `more` list](audits/2026-12-30-ui.md).
 3. Control from outside: commands without an interface with `--json`, plus `reload` and `select` for a running gitte, exist since 2026-12-26, see `docs/architecture.md`. Open: opening the diff, the branch list and the commit dialog from outside.
 4. Review comments with a way back to the agent. Exist since 2026-12-27, see `docs/architecture.md`. Open: telling an agent that waits that new comments are there.
 5. [UI and UX review of 0.4.0](audits/2026-12-28-ui.md). The first pass covers dialog safety, file selection, search and action visibility across terminal sizes. The review lists remaining questions for testing with people.

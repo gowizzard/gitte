@@ -174,7 +174,7 @@ pub fn withoutHunks(arena: Allocator, bytes: []const u8, left_out: []const u64) 
                 const id = hasher.final();
                 if (std.mem.findScalar(u64, left_out, id) != null) {
                     dropped += 1;
-                    try matched.append(arena, id);
+                    if (std.mem.findScalar(u64, matched.items, id) == null) try matched.append(arena, id);
                 } else {
                     kept += 1;
                     try kept_hunks.appendSlice(arena, hunk.items);

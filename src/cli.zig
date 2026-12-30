@@ -899,19 +899,27 @@ fn resolve(context: Context) !void {
     if (context.options.mine == context.options.theirs) context.fail("resolve needs --mine or --theirs", .{});
     if (paths.len == 0) context.fail("resolve needs at least one file, see gitte status", .{});
     const side: gitte.conflict.Side = if (context.options.mine) .mine else .theirs;
+    var removed: std.ArrayList([]const u8) = .empty;
     for (paths) |path| {
         const outcome = try context.repo.resolveConflict(arena, path, side);
         if (!outcome.ok) {
             _ = context.tell(.reload);
             context.fail("{s}: {s}", .{ path, outcome.text });
         }
+        if (std.mem.eql(u8, outcome.text, git.removed_file)) try removed.append(arena, path);
     }
     _ = context.tell(.reload);
     const left = (try context.repo.mergeState(arena)).conflicts;
-    const text = try std.fmt.allocPrint(arena, "kept {s} lines in: {s}\n{d} {s} still in conflict\n", .{
-        if (side == .mine) "my" else "their", try std.mem.join(arena, ", ", paths), left.len, if (left.len == 1) "file is" else "files are",
+    const text = try std.fmt.allocPrint(arena, "settled for {s} side: {s}\n{s}{s}{s}{d} {s} still in conflict\n", .{
+        if (side == .mine) "my" else "their",
+        try std.mem.join(arena, ", ", paths),
+        if (removed.items.len > 0) "removed, because that side deleted it: " else "",
+        try std.mem.join(arena, ", ", removed.items),
+        if (removed.items.len > 0) "\n" else "",
+        left.len,
+        if (left.len == 1) "file is" else "files are",
     });
-    try context.emit(.{ .ok = true, .resolved = paths, .side = @tagName(side), .conflicts = left }, text);
+    try context.emit(.{ .ok = true, .resolved = paths, .removed = removed.items, .side = @tagName(side), .conflicts = left }, text);
 }
 
 fn search(context: Context, query: []const u8) ![]git.Commit {
@@ -1211,11 +1219,40 @@ fn commit(context: Context) !void {
     if (merge.active and context.options.paths.len > 0) context.fail("a merge is committed as a whole, leave out the paths", .{});
     if (!merge.active and !try context.repo.hasChanges(arena)) context.fail("nothing to commit", .{});
 
-    const outcome = if (context.options.paths.len == 0)
-        try context.repo.commitAll(arena, message)
-    else
-        try context.repo.commitPaths(arena, message, context.options.paths);
+    const git_dir = try context.repo.gitDir(arena);
+    const chosen = gitte.selection.load(arena, context.io, git_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unreadable => context.fail("the lines left out in the interface could not be read, nothing was committed", .{}),
+    };
+    const whole = context.options.paths.len > 0;
+    var outcome: git.Outcome = undefined;
+    if (whole) {
+        outcome = try context.repo.commitPaths(arena, message, context.options.paths);
+    } else if (chosen.len == 0) {
+        outcome = try context.repo.commitAll(arena, message);
+    } else if (merge.active) {
+        var kept_out: std.ArrayList([]const u8) = .empty;
+        for (chosen) |entry| try kept_out.append(arena, entry.path);
+        outcome = try context.repo.commitMerge(arena, message, kept_out.items);
+    } else {
+        var paths: std.ArrayList([]const u8) = .empty;
+        for ((try context.repo.changes(arena)).files) |file| try paths.append(arena, file.path);
+        var ids: std.ArrayList(u64) = .empty;
+        for (chosen) |entry| try ids.append(arena, entry.id);
+        outcome = try context.repo.commitSelection(arena, message, paths.items, ids.items);
+        if (!outcome.ok and std.mem.eql(u8, outcome.text, git.lines_changed)) {
+            const kept = try gitte.selection.keep(arena, chosen, try context.repo.hunkIds(arena));
+            gitte.selection.save(arena, context.io, git_dir, kept) catch {};
+            context.fail("lines were left out in the interface and have changed since, that choice is dropped now; run the commit again", .{});
+        }
+    }
     if (!outcome.ok) context.fail("{s}", .{outcome.text});
+    const left_out: usize = if (whole) 0 else chosen.len;
+    if (!whole and !merge.active) gitte.selection.save(arena, context.io, git_dir, &.{}) catch {};
+    if (whole and chosen.len > 0) {
+        const kept = try gitte.selection.keep(arena, chosen, try context.repo.hunkIds(arena));
+        gitte.selection.save(arena, context.io, git_dir, kept) catch {};
+    }
 
     _ = context.tell(.reload);
     const head = std.mem.trim(u8, try git.run(arena, context.io, context.repo.root, &.{ "git", "rev-parse", "HEAD" }), "\r\n");
@@ -1224,13 +1261,25 @@ fn commit(context: Context) !void {
         head[0..@min(head.len, 7)],
         worktree.branch orelse "a detached commit",
     });
-    try context.emit(.{ .ok = true, .commit = head, .branch = worktree.branch, .message = message }, text);
+    const note = if (left_out == 0) text else try std.fmt.allocPrint(
+        arena,
+        "{s}{d} {s} left out in the interface stayed uncommitted\n",
+        .{ text, left_out, if (left_out == 1) "block of lines" else "blocks of lines" },
+    );
+    try context.emit(.{ .ok = true, .commit = head, .branch = worktree.branch, .message = message, .left_out = left_out }, note);
 }
 
 fn amend(context: Context, message: []const u8) !void {
     const arena = context.arena;
     const merge = try context.repo.mergeState(arena);
     if (merge.active) context.fail("finish or abort the merge first", .{});
+    const chosen = gitte.selection.load(arena, context.io, try context.repo.gitDir(arena)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unreadable => context.fail("the lines left out in the interface could not be read, nothing was committed", .{}),
+    };
+    if (chosen.len > 0 and try context.repo.hasChanges(arena)) {
+        context.fail("lines are left out in the interface and changing the last commit takes whole files, use gitte commit instead", .{});
+    }
     const paths: ?[]const []const u8 = if (context.options.paths.len > 0) context.options.paths else null;
     const outcome = try context.repo.amend(arena, if (message.len > 0) message else null, paths);
     _ = context.tell(.reload);

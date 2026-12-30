@@ -5,6 +5,7 @@ pub const forge = @import("forge.zig");
 pub const review = @import("review.zig");
 pub const text = @import("text.zig");
 pub const conflict = @import("conflict.zig");
+pub const selection = @import("selection.zig");
 
 test {
     _ = @import("git_test.zig");

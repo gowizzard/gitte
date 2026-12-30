@@ -76,11 +76,14 @@ Follow the colored lines from a commit to its parents. Labels with slightly roun
 | `z` | Stash the uncommitted changes, or on a stash: restore it |
 | `r` | Fetch from the remote and reload |
 
+The footer shows only the one of `commit`, `push` and `pull` that is due right now. The others are under `more`, and their keys work all the time.
+
 - **Commit:** `c` opens a bar at the bottom for the message; `gitte` does not start an editor. With nothing deselected, the commit contains all uncommitted changes, including new files. Hooks and signing work as in the shell.
 - **Selecting files:** In the file list of the uncommitted changes, every file has a checkmark. Clicking the checkmark or pressing the space bar excludes the file from the commit (`○`) or includes it again (`✓`). Deselected files are left untouched. After the commit, everything is selected again.
+- **Selecting lines:** In the diff of the uncommitted changes, every block of changed lines starts with the same checkmark. Tap that row or press the space bar to leave the block out of the next commit; the file then shows `◐` in the list. The lines stay in your folder. If you edit them afterwards, Gitte asks you to look again instead of guessing.
 - **Push:** creates the branch on the remote on the first push and never overwrites anything there.
 - **Pull:** If your branch can be fast-forwarded without a merge, that happens immediately. If both sides have new commits, `gitte` asks whether to merge.
-- **Conflicts:** If the merge stops, the header shows it in red and the affected files are marked with `!`. You or an agent resolve them in the files; `gitte` detects that the conflict markers are gone. Then `c` completes the merge. `a` aborts it and restores the state before the pull.
+- **Conflicts:** If the merge stops, the header shows it in red and the affected files are marked with `!`. For a file where you simply want one side, select it and choose `keep my lines` or `keep their lines` under `more`: only the places both sides changed are decided, everything else the merge brought stays. Otherwise you or an agent resolve them in the files; `gitte` detects that the conflict markers are gone. Then `c` completes the merge. `a` aborts it and restores the state before the pull.
 
 ### Branches
 
@@ -108,8 +111,20 @@ The footer only shows what you need all the time. Everything else is behind `mor
 | `v` | Undo the selected commit with a new commit that takes its changes back |
 | `w` | Open a branch in a new worktree, a second folder next to the repository |
 | `x` | On a worktree in the branch list: remove its folder |
+| `i` | Copy the selected commit of another branch onto yours, as a new commit |
+| `t` | Give the selected commit a tag such as `v1.2.0`, or push the tag it has |
+| `b` | Move your branch back to the selected earlier commit |
+| `1` `2` | On a file in conflict: keep my lines, keep their lines |
+
+Only in the list, without a key: `delete the tag`, `find lost commits` (lists commits that no branch or tag contains any more and brings one back as a branch) and, on a file, `history of this file`.
+
+The list names things in full, for example `merge feature/search into main`, and leaves out what does not apply: `pull from the remote` only appears when the remote is ahead.
 
 - **Undo:** Nothing is removed from the history, so this also works for commits that are pushed. If later commits changed the same lines, Gitte says so and changes nothing. A merge commit cannot be undone this way.
+- **Copying a commit:** If it does not fit onto your branch without conflicts, Gitte says so and changes nothing.
+- **Going back:** Your uncommitted changes stay, and Gitte refuses if they would be lost. It is only offered while the commits after that one are not pushed; for pushed commits use undo. What you leave behind is not deleted: `find lost commits` on the newest commit of the branch lists it.
+- **History of a file** is a search for `file:` and the path, so `Esc` or the `✕` in the header shows all commits again. You can also type it into the search yourself.
+- **Who changed a line:** tap a line in a diff. The bar for your comment also names the author, the day and the commit that changed the line last.
 - **Worktrees:** The folder is created next to the repository and named after it and the branch, for example `shop-fix-login`. A name that is not a branch yet becomes a new branch. Removing a worktree keeps its branch and is refused while the folder has uncommitted changes.
 - **Copy** uses the terminal's clipboard (OSC 52). In a terminal without it nothing is copied.
 
@@ -194,7 +209,9 @@ Use `gitte` for Git work: `gitte status --json`, `gitte diff --json`, `gitte com
 | Command | Effect |
 |---|---|
 | `gitte status` | Branch, distance to the remote and uncommitted changes |
-| `gitte log [-n N] [--search TEXT]` | The latest commits of all branches, 20 without `-n`; with `--search` only those with `TEXT` in the message, author or a branch name |
+| `gitte log [-n N] [--search TEXT] [--file PATH]` | The latest commits of all branches, 20 without `-n`; with `--search` only those with `TEXT` in the message, author or a branch name, with `--file` only those that changed that file |
+| `gitte blame FILE [-L FIRST[,LAST]] [--at REVISION]` | For every line the commit that changed it last |
+| `gitte lost` | Commits that no branch or tag contains any more |
 | `gitte branches` | Worktrees, branches and branches that exist only on the remote |
 | `gitte diff [REVISION] [PATH...]` | Changes as a patch, with `--json` as a list of files; with `PATH` only these files or folders |
 | `gitte remote` | Pipeline of the newest pushed commit and the open merge or pull request of the branch |
@@ -210,6 +227,10 @@ Use `gitte` for Git work: `gitte status --json`, `gitte diff --json`, `gitte com
 | `gitte discard PATH...` | Discard the changes to these files |
 | `gitte abort` | Abort a merge that stopped on conflicts |
 | `gitte revert REVISION` | Undo a commit with a new commit |
+| `gitte pick REVISION` | Copy a commit of another branch onto the current one |
+| `gitte reset REVISION` | Move the branch back to an earlier commit of its own history; uncommitted changes stay |
+| `gitte tag`, `gitte tag NAME [REVISION] [-m TEXT]`, `gitte tag push NAME`, `gitte tag delete NAME` | List the tags, create one, push one, delete one locally |
+| `gitte resolve FILE... --mine\|--theirs` | Settle the conflicts of files for one side; refused during a rebase, where the sides are swapped |
 | `gitte worktree add BRANCH [PATH]`, `gitte worktree remove PATH\|BRANCH` | Open a branch in a second folder, or remove that folder |
 | `gitte fetch` | Fetch from the remote without changing anything |
 | `gitte reload` | Every open `gitte` for this repository reloads |
@@ -238,7 +259,9 @@ The way back works too: the agent shows you its changes with `gitte show`, you c
 
 ## Limitations
 
-- Left out on purpose: rebase with reordering, cherry-pick, creating tags, bisect, submodules and committing single lines of a file.
+- Left out on purpose: rebase with reordering, bisect and submodules. Lines are chosen for a commit in blocks, not one by one, and a conflict is settled for a whole file or by hand.
+- A commit that is copied or undone must fit without conflicts; Gitte does not stop halfway.
+- The history of a file does not follow renames.
 - The search covers messages, authors, branch names and commit ids, not the contents of files.
 - Review comments stay on your machine. They are not posted to GitLab or GitHub.
 - Gitte does not watch the working directory. After changes made outside of it, `r` reloads.

@@ -106,6 +106,14 @@ pub const not_behind = "that commit is not behind the current one, there is noth
 pub const pushed_commits = "some of the commits after it are already pushed, undo them one by one instead";
 pub const not_in_conflict = "that file is not in conflict";
 pub const lines_changed = "the lines you left out have changed, look at them again";
+const plain_folders = "merge.directoryRenames=false";
+pub const half_settled = "this file was edited by hand since the conflict, finish it by hand";
+pub const tag_holds = "only this tag still holds its commits, make a branch there first";
+pub const staged_apart = "some staged changes differ from the files, commit or unstage them first";
+pub const untracked_in_the_way = "a new file here would be replaced, move it away or commit it first";
+pub const wrong_side = "during a rebase the sides are swapped, settle this file by hand";
+pub const no_lines = "this file cannot be settled line by line here, settle it by hand";
+pub const removed_file = "removed";
 pub const outside_repository = "that file is not part of this repository";
 
 pub const Tag = struct {
@@ -266,8 +274,14 @@ pub const Repo = struct {
         const ref = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{branch});
         const merge_key = try std.fmt.allocPrint(arena, "branch.{s}.merge", .{branch});
         const tracked = try self.setting(arena, merge_key) orelse "";
-        if (upstream and std.mem.eql(u8, tracked, ref)) return self.act(arena, &.{ "git", "push", remote, ref });
-        return self.act(arena, &.{ "git", "push", "--set-upstream", remote, ref });
+        const tip = try self.commitOf(arena, ref) orelse return .{ .ok = false, .text = no_commit };
+        const spec = try std.fmt.allocPrint(arena, "{s}:{s}", .{ tip, ref });
+        const pushed = try self.act(arena, &.{ "git", "push", remote, spec });
+        if (!pushed.ok or (upstream and std.mem.eql(u8, tracked, ref))) return pushed;
+        const remote_key = try std.fmt.allocPrint(arena, "branch.{s}.remote", .{branch});
+        _ = try self.act(arena, &.{ "git", "config", "--local", remote_key, remote });
+        _ = try self.act(arena, &.{ "git", "config", "--local", merge_key, ref });
+        return pushed;
     }
 
     pub fn pull(self: Repo, arena: Allocator) Error!Outcome {
@@ -298,41 +312,125 @@ pub const Repo = struct {
         if (try self.ignoredInTheWay(arena, target)) |refusal| return refusal;
         if (!merge) return self.act(arena, &.{ "git", "merge", "--ff-only", target });
         const message = try std.fmt.allocPrint(arena, "Merge remote-tracking branch '{s}'", .{upstream});
-        return self.act(arena, &.{ "git", "merge", "--no-edit", "-m", message, target });
+        return self.act(arena, &.{ "git", "-c", plain_folders, "merge", "--no-edit", "-m", message, target });
     }
 
     fn ignoredInTheWay(self: Repo, arena: Allocator, target: []const u8) Error!?Outcome {
         const range = try std.fmt.allocPrint(arena, "HEAD...{s}", .{target});
-        const added = self.read(arena, &.{
-            "git", "diff", "--name-only", "--diff-filter=A", "--no-renames", "-z", "--end-of-options", range, "--",
+        const touched = self.read(arena, &.{
+            "git", "diff", "--name-only", "--no-renames", "-z", "--end-of-options", range, "--",
         }) catch return null;
-        return self.refuseIgnored(arena, added);
+        return self.refuseIgnored(arena, touched);
     }
 
     fn refuseIgnored(self: Repo, arena: Allocator, incoming: []const u8) Error!?Outcome {
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(arena, &.{ "git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--" });
         const fixed = argv.items.len;
+        var seen: Folders = .empty;
         var names = std.mem.tokenizeScalar(u8, incoming, 0);
-        while (names.next()) |name| {
-            if (argv.items.len - fixed >= 500) break;
-            const full = try std.fs.path.join(arena, &.{ self.root, name });
-            _ = std.Io.Dir.cwd().statFile(self.io, full, .{ .follow_symlinks = false }) catch continue;
-            try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{name}));
+        while (true) {
+            const next = names.next();
+            if (next) |name| {
+                var parts = std.mem.splitScalar(u8, name, '/');
+                var real: []const u8 = "";
+                while (parts.next()) |part| {
+                    const folder = try std.fs.path.join(arena, &.{ self.root, real });
+                    const full = try std.fs.path.join(arena, &.{ folder, part });
+                    const stat = std.Io.Dir.cwd().statFile(self.io, full, .{ .follow_symlinks = false }) catch break;
+                    const found = self.namesOnDisk(arena, &seen, folder, part, stat.inode) orelse
+                        return .{ .ok = false, .text = "the ignored files could not be checked, nothing was changed" };
+                    if (parts.peek() != null and stat.kind == .directory) {
+                        real = try std.fs.path.join(arena, &.{ real, found[0] });
+                        continue;
+                    }
+                    for (found) |entry| {
+                        try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{try std.fs.path.join(arena, &.{ real, entry })}));
+                    }
+                    break;
+                }
+            }
+            const full_batch = argv.items.len - fixed >= 500;
+            if (next != null and !full_batch) continue;
+            if (argv.items.len > fixed) {
+                const listed = self.read(arena, argv.items) catch
+                    return .{ .ok = false, .text = "the ignored files could not be checked, nothing was changed" };
+                var ignored = std.mem.tokenizeScalar(u8, listed, 0);
+                if (ignored.next()) |first| return .{ .ok = false, .text = try std.fmt.allocPrint(
+                    arena,
+                    "{s} is an ignored file here and would be replaced, move it away first",
+                    .{first},
+                ) };
+                argv.shrinkRetainingCapacity(fixed);
+            }
+            if (next == null) return null;
         }
-        if (argv.items.len == fixed) return null;
-        const listed = self.read(arena, argv.items) catch return null;
-        var ignored = std.mem.tokenizeScalar(u8, listed, 0);
-        const first = ignored.next() orelse return null;
-        return .{ .ok = false, .text = try std.fmt.allocPrint(
-            arena,
-            "{s} is an ignored file here and would be replaced, move it away first",
-            .{first},
-        ) };
+    }
+
+    const Folder = struct {
+        names: std.StringArrayHashMapUnmanaged(void) = .empty,
+        inodes: ?[]const ?std.Io.File.INode = null,
+    };
+    const Folders = std.StringHashMapUnmanaged(*Folder);
+
+    fn namesOnDisk(self: Repo, arena: Allocator, seen: *Folders, folder: []const u8, wanted: []const u8, inode: std.Io.File.INode) ?[]const []const u8 {
+        const listed = seen.get(folder) orelse read: {
+            var dir = std.Io.Dir.cwd().openDir(self.io, folder, .{ .iterate = true }) catch return null;
+            defer dir.close(self.io);
+            const fresh = arena.create(Folder) catch return null;
+            fresh.* = .{};
+            var entries = dir.iterate();
+            while (entries.next(self.io) catch return null) |entry| {
+                fresh.names.put(arena, arena.dupe(u8, entry.name) catch return null, {}) catch return null;
+            }
+            seen.put(arena, folder, fresh) catch return null;
+            break :read fresh;
+        };
+        if (listed.names.getKey(wanted)) |name| return arena.dupe([]const u8, &.{name}) catch null;
+        const inodes = listed.inodes orelse load: {
+            const loaded = arena.alloc(?std.Io.File.INode, listed.names.count()) catch return null;
+            for (listed.names.keys(), loaded) |name, *slot| {
+                const full = std.fs.path.join(arena, &.{ folder, name }) catch return null;
+                slot.* = if (std.Io.Dir.cwd().statFile(self.io, full, .{ .follow_symlinks = false })) |stat| stat.inode else |_| null;
+            }
+            listed.inodes = loaded;
+            break :load loaded;
+        };
+        var same: std.ArrayList([]const u8) = .empty;
+        for (listed.names.keys(), inodes) |name, known| {
+            if (known == inode) same.append(arena, name) catch return null;
+        }
+        return if (same.items.len == 0) null else same.items;
+    }
+
+    fn stagedApart(self: Repo, arena: Allocator, besides: []const []const u8) Error!bool {
+        const staged = self.read(arena, &.{ "git", "diff", "--cached", "--name-only", "--no-renames", "-z", "--" }) catch return false;
+        if (staged.len == 0) return false;
+        const loose = self.read(arena, &.{ "git", "diff", "--name-only", "--no-renames", "-z", "--" }) catch return false;
+        var names = std.mem.tokenizeScalar(u8, staged, 0);
+        while (names.next()) |name| {
+            if (matchesExactly(name, besides)) continue;
+            var others = std.mem.tokenizeScalar(u8, loose, 0);
+            while (others.next()) |other| {
+                if (std.mem.eql(u8, name, other)) return true;
+            }
+        }
+        return false;
     }
 
     pub fn abortMerge(self: Repo, arena: Allocator) Error!Outcome {
         return self.act(arena, &.{ "git", "merge", "--abort" });
+    }
+
+    pub fn mergeSubject(self: Repo, arena: Allocator) ?[]const u8 {
+        const dir = self.gitDir(arena) catch return null;
+        const full = std.fs.path.join(arena, &.{ dir, "MERGE_MSG" }) catch return null;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, full, arena, .limited(1 << 20)) catch return null;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        const first = std.mem.trim(u8, lines.first(), "\r\t ");
+        if (first.len == 0 or first.len > 200 or first[0] == '#') return null;
+        if (!text_rules.isClean(first, .line)) return null;
+        return first;
     }
 
     pub fn mergeState(self: Repo, arena: Allocator) Error!Merge {
@@ -369,8 +467,16 @@ pub const Repo = struct {
 
     pub fn createBranch(self: Repo, arena: Allocator, branch: []const u8, start: ?[]const u8) Error!Outcome {
         if (branch.len == 0 or branch[0] == '-') return .{ .ok = false, .text = invalid_name };
-        if (start) |point| return self.act(arena, &.{ "git", "switch", "--create", branch, point });
-        return self.act(arena, &.{ "git", "switch", "--create", branch });
+        if (start) |named| {
+            const tracking = try std.fmt.allocPrint(arena, "refs/remotes/{s}", .{named});
+            const local = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{named});
+            const point = if (!try self.has(arena, local) and try self.has(arena, tracking))
+                tracking
+            else
+                try self.resolve(arena, named) orelse return .{ .ok = false, .text = no_commit };
+            return self.act(arena, &.{ "git", "switch", "--no-overwrite-ignore", "--create", branch, point });
+        }
+        return self.act(arena, &.{ "git", "switch", "--no-overwrite-ignore", "--create", branch });
     }
 
     pub fn inHead(self: Repo, arena: Allocator, path: []const u8) Error!bool {
@@ -451,7 +557,11 @@ pub const Repo = struct {
 
     pub fn stashPop(self: Repo, arena: Allocator, hash: []const u8) Error!Outcome {
         const ref = try self.stashRef(arena, hash) orelse return .{ .ok = false, .text = no_stash };
-        return self.act(arena, &.{ "git", "stash", "pop", ref });
+        const touched = self.read(arena, &.{
+            "git", "diff", "--name-only", "--no-renames", "-z", "--end-of-options", try std.fmt.allocPrint(arena, "{s}^", .{hash}), hash, "--",
+        }) catch return .{ .ok = false, .text = no_stash };
+        if (try self.refuseIgnored(arena, touched)) |refusal| return refusal;
+        return self.act(arena, &.{ "git", "-c", plain_folders, "stash", "pop", ref });
     }
 
     pub fn stashDrop(self: Repo, arena: Allocator, hash: []const u8) Error!Outcome {
@@ -468,28 +578,27 @@ pub const Repo = struct {
         const exact = (try self.has(arena, tag)) and (is_local or try self.has(arena, remote));
         const target = if (!exact) branch else if (is_local) local else remote;
         if (try self.ignoredInTheWay(arena, target)) |refusal| return refusal;
-        if (!exact) return self.act(arena, &.{ "git", "merge", "--no-edit", branch });
+        if (!exact) return self.act(arena, &.{ "git", "-c", plain_folders, "merge", "--no-edit", branch });
         const message = try std.fmt.allocPrint(arena, "Merge {s} '{s}'", .{
             if (is_local) "branch" else "remote-tracking branch",
             branch,
         });
-        return self.act(arena, &.{ "git", "merge", "--no-edit", "-m", message, target });
+        return self.act(arena, &.{ "git", "-c", plain_folders, "merge", "--no-edit", "-m", message, target });
     }
 
-    pub fn revert(self: Repo, arena: Allocator, revision: []const u8) Error!Outcome {
-        if (revision.len == 0 or revision[0] == '-') return .{ .ok = false, .text = no_commit };
+    pub fn revert(self: Repo, arena: Allocator, named: []const u8) Error!Outcome {
+        const revision = try self.resolve(arena, named) orelse return .{ .ok = false, .text = no_commit };
         const second = try std.fmt.allocPrint(arena, "{s}^2", .{revision});
         const merged = try self.act(arena, &.{ "git", "rev-parse", "--verify", "--quiet", second });
         if (merged.ok) return .{ .ok = false, .text = merge_revert };
         if (try self.openOperation(arena)) |name| {
             return .{ .ok = false, .text = try std.fmt.allocPrint(arena, "finish or abort the open {s} first", .{name}) };
         }
-        const before = try std.fmt.allocPrint(arena, "{s}^", .{revision});
-        const removed = self.read(arena, &.{
-            "git", "diff", "--name-only", "--diff-filter=D", "--no-renames", "-z", "--end-of-options", before, revision, "--",
-        }) catch "";
-        if (try self.refuseIgnored(arena, removed)) |refusal| return refusal;
-        const outcome = try self.act(arena, &.{ "git", "revert", "--no-edit", "--end-of-options", revision });
+        const touched = self.read(arena, &.{
+            "git", "diff-tree", "--root", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z", "--end-of-options", revision,
+        }) catch return .{ .ok = false, .text = no_commit };
+        if (try self.refuseIgnored(arena, touched)) |refusal| return refusal;
+        const outcome = try self.act(arena, &.{ "git", "-c", plain_folders, "revert", "--no-edit", "--end-of-options", revision });
         if (outcome.ok) return outcome;
         if (try self.has(arena, "REVERT_HEAD")) _ = try self.act(arena, &.{ "git", "revert", "--abort" });
         if (std.mem.eql(u8, outcome.text, "nothing to commit")) return .{ .ok = false, .text = nothing_to_undo };
@@ -641,13 +750,12 @@ pub const Repo = struct {
         const contained = try self.act(arena, &.{ "git", "merge-base", "--is-ancestor", hash, "HEAD" });
         if (contained.ok) return .{ .ok = false, .text = pick_empty };
 
-        const before = try std.fmt.allocPrint(arena, "{s}^", .{hash});
-        const added = self.read(arena, &.{
-            "git", "diff", "--name-only", "--diff-filter=A", "--no-renames", "-z", "--end-of-options", before, hash, "--",
-        }) catch "";
-        if (try self.refuseIgnored(arena, added)) |refusal| return refusal;
+        const touched = self.read(arena, &.{
+            "git", "diff-tree", "--root", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z", "--end-of-options", hash,
+        }) catch return .{ .ok = false, .text = no_commit };
+        if (try self.refuseIgnored(arena, touched)) |refusal| return refusal;
 
-        const outcome = try self.act(arena, &.{ "git", "cherry-pick", "--end-of-options", hash });
+        const outcome = try self.act(arena, &.{ "git", "-c", plain_folders, "cherry-pick", "--end-of-options", hash });
         if (outcome.ok) return outcome;
         const stopped = try self.has(arena, "CHERRY_PICK_HEAD");
         const unmerged = self.read(arena, &.{ "git", "ls-files", "--unmerged", "-z" }) catch "";
@@ -686,8 +794,24 @@ pub const Repo = struct {
     pub fn createTag(self: Repo, arena: Allocator, name: []const u8, revision: ?[]const u8, message: ?[]const u8) Error!Outcome {
         const ref = try tagRef(arena, name) orelse return .{ .ok = false, .text = invalid_tag };
         const valid = try self.act(arena, &.{ "git", "check-ref-format", ref });
-        if (!valid.ok) return .{ .ok = false, .text = invalid_tag };
+        if (!valid.ok or std.mem.eql(u8, name, "@") or std.mem.endsWith(u8, name, "HEAD")) return .{ .ok = false, .text = invalid_tag };
+        for ([_][]const u8{ "refs/", "heads/", "tags/", "remotes/" }) |prefix| {
+            if (std.mem.startsWith(u8, name, prefix)) return .{ .ok = false, .text = invalid_tag };
+        }
+        if (try self.has(arena, try std.fmt.allocPrint(arena, "refs/remotes/{s}", .{name}))) {
+            return .{ .ok = false, .text = "a branch has that name already, choose another one for the tag" };
+        }
+        if (isHash(name)) return .{ .ok = false, .text = invalid_tag };
+        if (isHex(name) and name.len >= 4) {
+            const taken = self.read(arena, &.{ "git", "rev-parse", try std.fmt.allocPrint(arena, "--disambiguate={s}", .{name}) }) catch "";
+            if (std.mem.trim(u8, taken, "\r\n ").len > 0) {
+                return .{ .ok = false, .text = "a commit id starts like that, choose another name for the tag" };
+            }
+        }
         if (try self.has(arena, ref)) return .{ .ok = false, .text = tag_exists };
+        if (try self.has(arena, try std.fmt.allocPrint(arena, "refs/heads/{s}", .{name}))) {
+            return .{ .ok = false, .text = "a branch has that name already, choose another one for the tag" };
+        }
         const hash = try self.resolve(arena, revision orelse "HEAD") orelse return .{ .ok = false, .text = no_commit };
         if (message) |words| {
             return self.act(arena, &.{ "git", "tag", "--annotate", "--message", words, "--end-of-options", name, hash });
@@ -698,6 +822,10 @@ pub const Repo = struct {
     pub fn deleteTag(self: Repo, arena: Allocator, name: []const u8) Error!Outcome {
         const ref = try tagRef(arena, name) orelse return .{ .ok = false, .text = invalid_tag };
         if (!try self.has(arena, ref)) return .{ .ok = false, .text = no_tag };
+        const only = self.read(arena, &.{
+            "git", "rev-list", "--max-count=1", ref, "--not", try std.fmt.allocPrint(arena, "--exclude={s}", .{ref}), "--all",
+        }) catch return .{ .ok = false, .text = no_tag };
+        if (std.mem.trim(u8, only, "\r\n ").len > 0) return .{ .ok = false, .text = tag_holds };
         return self.act(arena, &.{ "git", "tag", "--delete", "--end-of-options", name });
     }
 
@@ -724,6 +852,11 @@ pub const Repo = struct {
         const all = std.mem.trim(u8, try self.read(arena, &.{ "git", "rev-list", "--count", range }), "\r\n ");
         const local = std.mem.trim(u8, try self.read(arena, &.{ "git", "rev-list", "--count", "HEAD", unpushed, "--not", "--remotes" }), "\r\n ");
         if (!std.mem.eql(u8, all, local)) return .{ .ok = false, .text = pushed_commits };
+        if (try self.stagedApart(arena, &.{})) return .{ .ok = false, .text = staged_apart };
+        const differing = self.read(arena, &.{
+            "git", "diff", "--name-only", "--no-renames", "-z", "--end-of-options", "HEAD", hash, "--",
+        }) catch return .{ .ok = false, .text = no_commit };
+        if (try self.refuseIgnored(arena, differing)) |refusal| return refusal;
         return self.act(arena, &.{ "git", "reset", "--keep", "--end-of-options", hash });
     }
 
@@ -836,37 +969,123 @@ pub const Repo = struct {
         if (path.len == 0 or path[0] == '-') return .{ .ok = false, .text = not_in_conflict };
         const spec = try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path});
         const listed = self.read(arena, &.{ "git", "ls-files", "--unmerged", "-z", "--", spec }) catch "";
-        var mine = false;
-        var theirs = false;
+        var mine: ?[]const u8 = null;
+        var theirs: ?[]const u8 = null;
+        var origin: ?[]const u8 = null;
+        var mode: []const u8 = "100644";
         var plain = true;
         var entries = std.mem.tokenizeScalar(u8, listed, 0);
         while (entries.next()) |entry| {
             const tab = std.mem.findScalar(u8, entry, '\t') orelse continue;
             if (!std.mem.eql(u8, entry[tab + 1 ..], path)) continue;
             var words = std.mem.tokenizeScalar(u8, entry[0..tab], ' ');
-            const mode = words.next() orelse continue;
-            _ = words.next();
+            const kind = words.next() orelse continue;
+            const object = words.next() orelse continue;
             const slot = words.next() orelse continue;
-            if (!std.mem.startsWith(u8, mode, "100")) plain = false;
-            if (std.mem.eql(u8, slot, "2")) mine = true;
-            if (std.mem.eql(u8, slot, "3")) theirs = true;
+            if (!isHash(object)) continue;
+            if (!std.mem.startsWith(u8, kind, "100")) plain = false;
+            if (std.mem.eql(u8, slot, "1")) origin = object;
+            if (std.mem.eql(u8, slot, "2")) mine = object;
+            if (std.mem.eql(u8, slot, "3")) theirs = object;
+            if (std.mem.eql(u8, slot, if (side == .mine) "2" else "3")) mode = kind;
         }
-        if (!mine and !theirs) return .{ .ok = false, .text = not_in_conflict };
+        if (mine == null and theirs == null) return .{ .ok = false, .text = not_in_conflict };
+        if (try self.openOperation(arena)) |name| {
+            if (std.mem.eql(u8, name, "rebase")) return .{ .ok = false, .text = wrong_side };
+        }
 
         const wanted = if (side == .mine) mine else theirs;
-        if (!wanted) return self.act(arena, &.{ "git", "rm", "--quiet", "--force", "--", spec });
+        if (wanted == null) {
+            const gone = try self.act(arena, &.{ "git", "rm", "--quiet", "--force", "--", spec });
+            return if (gone.ok) .{ .ok = true, .text = removed_file } else gone;
+        }
 
-        if (mine and theirs and plain) merged: {
-            const full = try self.plainFile(arena, path) orelse break :merged;
-            const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, full, arena, .limited(details_limit)) catch break :merged;
-            const settled = try conflict.resolve(arena, bytes, side) orelse break :merged;
-            std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = full, .data = settled }) catch
-                return .{ .ok = false, .text = "the file could not be written" };
-            return self.act(arena, &.{ "git", "add", "--", spec });
+        const driver = self.read(arena, &.{ "git", "check-attr", "-z", "merge", "--", path }) catch "";
+        var fields = std.mem.splitScalar(u8, driver, 0);
+        _ = fields.next();
+        _ = fields.next();
+        const rule = fields.next() orelse "unspecified";
+        const by_lines = std.mem.eql(u8, rule, "unspecified") or std.mem.eql(u8, rule, "set") or std.mem.eql(u8, rule, "text");
+
+        const on_disk = try std.fs.path.join(arena, &.{ self.root, path });
+        if (std.Io.Dir.cwd().statFile(self.io, on_disk, .{ .follow_symlinks = false })) |stat| {
+            if (stat.kind == .directory) return .{ .ok = false, .text = no_lines };
+        } else |_| {}
+
+        if (mine != null and theirs != null and plain and by_lines) lines: {
+            const start = origin orelse std.mem.trim(u8, self.read(arena, &.{ "git", "hash-object", "-w", "-t", "blob", "/dev/null" }) catch
+                return .{ .ok = false, .text = no_lines }, "\r\n");
+            const merged = try std.process.run(arena, self.io, .{
+                .argv = &.{ "git", "merge-file", "--diff-algorithm", "histogram", if (side == .mine) "--ours" else "--theirs", "--object-id", mine.?, start, theirs.? },
+                .cwd = .{ .path = self.root },
+                .environ_map = self.env,
+            });
+            const object = std.mem.trim(u8, merged.stdout, "\r\n ");
+            const done = switch (merged.term) {
+                .exited => |code| code == 0 and isHash(object),
+                else => false,
+            };
+            if (!done) {
+                if (std.mem.find(u8, merged.stderr, "binary") == null) return .{ .ok = false, .text = no_lines };
+                break :lines;
+            }
+            if (try self.plainFile(arena, path)) |full| {
+                const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, full, arena, .limited(details_limit)) catch
+                    return .{ .ok = false, .text = no_lines };
+                if (conflict.count(bytes) == 0 and conflict.count(try self.asStored(arena, path, full)) == 0) {
+                    return .{ .ok = false, .text = not_in_conflict };
+                }
+                if (!try self.asGitWroteIt(arena, path, full, bytes, mine.?, start, theirs.?)) return .{ .ok = false, .text = half_settled };
+            }
+            const entry = try std.fmt.allocPrint(arena, "{s},{s},{s}", .{ mode, object, path });
+            const placed = try self.act(arena, &.{ "git", "update-index", "--cacheinfo", entry });
+            if (!placed.ok) return placed;
+            const written = try self.act(arena, &.{ "git", "checkout-index", "--force", "--", path });
+            if (!written.ok) _ = try self.act(arena, &.{ "git", "update-index", "--unresolve", "--", path });
+            return written;
         }
         const taken = try self.act(arena, &.{ "git", "checkout", if (side == .mine) "--ours" else "--theirs", "--", spec });
         if (!taken.ok) return taken;
         return self.act(arena, &.{ "git", "add", "--", spec });
+    }
+
+    fn asStored(self: Repo, arena: Allocator, path: []const u8, full: []const u8) Error![]const u8 {
+        const pathed = try std.fmt.allocPrint(arena, "--path={s}", .{path});
+        const id = std.mem.trim(u8, self.read(arena, &.{ "git", "hash-object", "-w", pathed, "--", full }) catch "", "\r\n ");
+        return if (isHash(id)) self.read(arena, &.{ "git", "cat-file", "blob", id }) catch "" else "";
+    }
+
+    fn asGitWroteIt(self: Repo, arena: Allocator, path: []const u8, full: []const u8, bytes: []const u8, mine: []const u8, start: []const u8, theirs: []const u8) Error!bool {
+        var stored: ?[]const u8 = null;
+        const styles = [_][]const u8{ "merge.conflictStyle=merge", "merge.conflictStyle=diff3", "merge.conflictStyle=zdiff3" };
+        for (styles) |style| {
+            const fresh = try std.process.run(arena, self.io, .{
+                .argv = &.{ "git", "-c", style, "merge-file", "--diff-algorithm", "histogram", "-p", "--object-id", mine, start, theirs },
+                .cwd = .{ .path = self.root },
+                .environ_map = self.env,
+            });
+            if (conflict.untouched(bytes, fresh.stdout)) return true;
+            if (stored == null) {
+                stored = try self.asStored(arena, path, full);
+            }
+            if (stored.?.len > 0 and conflict.untouched(stored.?, fresh.stdout)) return true;
+        }
+        return false;
+    }
+
+    pub fn hunkIds(self: Repo, arena: Allocator) Error![]const u64 {
+        const bytes = self.read(arena, &.{
+            "git", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--patch", "--no-renames", "--no-textconv", "HEAD", "--",
+        }) catch |err| switch (err) {
+            error.GitFailed => return &.{},
+            else => |e| return e,
+        };
+        var ids: std.ArrayList(u64) = .empty;
+        const parsed = try diff.parse(arena, bytes);
+        for (parsed.files) |file| for (file.lines) |line| {
+            if (line.kind == .hunk) try ids.append(arena, line.id);
+        };
+        return ids.items;
     }
 
     pub fn commitSelection(
@@ -881,7 +1100,7 @@ pub const Repo = struct {
 
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(arena, &.{
-            "git", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--patch", "--no-renames", "--binary", "--full-index", "HEAD", "--",
+            "git", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--patch", "--no-renames", "--no-textconv", "--binary", "--full-index", "HEAD", "--",
         });
         for (paths) |path| try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path}));
         if (paths.len == 0) return .{ .ok = false, .text = "nothing to commit" };
@@ -904,6 +1123,7 @@ pub const Repo = struct {
         const patch_file = try std.fs.path.join(arena, &.{ dir, "selection.patch" });
         std.Io.Dir.cwd().createDirPath(self.io, dir) catch return .{ .ok = false, .text = "the selection could not be written" };
 
+        if (try self.stagedApart(arena, paths)) return .{ .ok = false, .text = staged_apart };
         const kept = self.keepIndex(arena);
         const cleared = try self.act(arena, &.{ "git", "reset", "--quiet" });
         if (!cleared.ok) return self.settle(kept, cleared);
@@ -1015,15 +1235,43 @@ pub const Repo = struct {
     }
 
     pub fn resolve(self: Repo, arena: Allocator, revision: []const u8) Error!?[]const u8 {
-        if (revision.len == 0 or revision[0] == '-') return null;
-        const commit = try std.fmt.allocPrint(arena, "{s}^{{commit}}", .{revision});
+        if (revision.len == 0 or revision[0] == '-' or revision[0] == '^') return null;
+        if (isHash(revision)) return self.commitOf(arena, revision);
+        if (std.mem.findAny(u8, revision, "~^")) |cut| {
+            if (cut > 0 and std.mem.findAny(u8, revision[0..cut], "@{:") == null) {
+                const stem = try self.resolve(arena, revision[0..cut]) orelse return null;
+                return self.commitOf(arena, try std.fmt.allocPrint(arena, "{s}{s}", .{ stem, revision[cut..] }));
+            }
+        }
+        for ([_][]const u8{ "refs/heads/", "refs/remotes/" }) |prefix| {
+            const ref = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, revision });
+            if (try self.has(arena, ref)) return self.commitOf(arena, ref);
+        }
+        if (isHex(revision) and revision.len >= 4) {
+            const prefix = try std.fmt.allocPrint(arena, "--disambiguate={s}", .{revision});
+            const listed = self.read(arena, &.{ "git", "rev-parse", prefix }) catch "";
+            var found: ?[]const u8 = null;
+            var objects = std.mem.tokenizeAny(u8, listed, "\r\n");
+            while (objects.next()) |object| {
+                const commit = try self.commitOf(arena, object) orelse continue;
+                if (found != null) return null;
+                found = commit;
+            }
+            if (found) |commit| return commit;
+        }
+        return self.commitOf(arena, revision);
+    }
+
+    fn commitOf(self: Repo, arena: Allocator, name: []const u8) Error!?[]const u8 {
+        const commit = try std.fmt.allocPrint(arena, "{s}^{{commit}}", .{name});
         const out = self.read(arena, &.{
             "git", "rev-parse", "--verify", "--quiet", "--end-of-options", commit,
         }) catch |err| switch (err) {
             error.GitFailed => return null,
             else => |e| return e,
         };
-        return std.mem.trim(u8, out, "\r\n");
+        const hash = std.mem.trim(u8, out, "\r\n");
+        return if (isHash(hash)) hash else null;
     }
 
     pub fn worktrees(self: Repo, arena: Allocator) Error![]Worktree {
@@ -1291,7 +1539,7 @@ pub const Repo = struct {
             }
         } else {
             try argv.appendSlice(arena, &.{
-                "git", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--patch", "--no-renames", try self.base(arena), "--",
+                "git", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--patch", "--no-renames", "--no-textconv", try self.base(arena), "--",
             });
         }
         for (only) |path| try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path}));
@@ -1559,6 +1807,9 @@ pub fn explain(output: []const u8) []const u8 {
     if (std.mem.find(u8, output, "without `workflow` scope") != null) {
         return "the login for git may not change workflows, it lacks the workflow scope";
     }
+    if (std.mem.find(u8, output, "matches more than one") != null) {
+        return "the remote has a tag and a branch that Git cannot tell apart, delete that tag on the remote";
+    }
     if (std.mem.find(u8, output, "[rejected]") != null or std.mem.find(u8, output, "non-fast-forward") != null) {
         return "pull first, the remote is ahead";
     }
@@ -1579,6 +1830,7 @@ pub fn explain(output: []const u8) []const u8 {
     if (std.mem.find(u8, output, "untracked working tree files would be overwritten") != null) {
         return "a file that git does not track here would be replaced, move it away first";
     }
+    if (std.mem.find(u8, output, "Untracked working tree file") != null) return untracked_in_the_way;
     if (std.mem.find(u8, output, "would be overwritten") != null) {
         return "commit or discard your changes first";
     }
@@ -1650,7 +1902,7 @@ pub fn parseBlame(arena: Allocator, bytes: []const u8) Allocator.Error![]const B
 }
 
 pub fn dayOf(seconds: i64) [10]u8 {
-    const epoch: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(seconds, 0)) };
+    const epoch: std.time.epoch.EpochSeconds = .{ .secs = @intCast(std.math.clamp(seconds, 0, 253402300799)) };
     const year_day = epoch.getEpochDay().calculateYearDay();
     const month_day = year_day.calculateMonthDay();
     var buf: [10]u8 = undefined;
@@ -1680,6 +1932,14 @@ fn runWith(
 
 pub fn run(arena: Allocator, io: Io, cwd: []const u8, argv: []const []const u8) Error![]u8 {
     return runWith(arena, io, cwd, null, argv, 0);
+}
+
+fn isHex(text: []const u8) bool {
+    if (text.len == 0 or text.len > 64) return false;
+    for (text) |char| {
+        if (!std.ascii.isHex(char)) return false;
+    }
+    return true;
 }
 
 pub fn isHash(text: []const u8) bool {
