@@ -156,14 +156,17 @@ pub const Repo = struct {
     }
 
     pub fn push(self: Repo, arena: Allocator, branch: []const u8, upstream: bool) Error!Outcome {
-        if (upstream) return self.act(arena, &.{ "git", "push" });
         const remotes = run(arena, self.io, self.root, &.{ "git", "remote" }) catch |err| switch (err) {
             error.GitFailed => "",
             else => |e| return e,
         };
         if (std.mem.trim(u8, remotes, "\r\n ").len == 0) return .{ .ok = false, .text = "no remote to push to" };
         const remote = try self.pushRemote(arena, branch) orelse return .{ .ok = false, .text = several_remotes };
-        return self.act(arena, &.{ "git", "push", "--set-upstream", remote, branch });
+        const ref = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{branch});
+        const merge_key = try std.fmt.allocPrint(arena, "branch.{s}.merge", .{branch});
+        const tracked = try self.setting(arena, merge_key) orelse "";
+        if (upstream and std.mem.eql(u8, tracked, ref)) return self.act(arena, &.{ "git", "push", remote, ref });
+        return self.act(arena, &.{ "git", "push", "--set-upstream", remote, ref });
     }
 
     pub fn pull(self: Repo, arena: Allocator) Error!Outcome {
@@ -632,7 +635,7 @@ pub const Repo = struct {
             else => |e| return e,
         };
         var records = std.mem.tokenizeScalar(u8, tracked, 0);
-        while (records.next()) |record| try parseNumstat(arena, record, &files);
+        while (records.next()) |record| try parseNumstatLine(arena, record, &files);
 
         const untracked = try jobs.others.finish(arena, self.io);
         var paths = std.mem.tokenizeScalar(u8, untracked, 0);
@@ -1226,18 +1229,29 @@ pub fn countLines(bytes: []const u8) ?u32 {
 
 fn parseNumstat(arena: Allocator, bytes: []const u8, files: *std.ArrayList(FileChange)) Allocator.Error!void {
     var lines = std.mem.splitScalar(u8, bytes, '\n');
-    while (lines.next()) |line| {
-        var cols = std.mem.splitScalar(u8, line, '\t');
-        const added = cols.next() orelse continue;
-        const deleted = cols.next() orelse continue;
-        const path = cols.rest();
-        if (path.len == 0) continue;
-        try files.append(arena, .{
-            .added = std.fmt.parseInt(u32, added, 10) catch null,
-            .deleted = std.fmt.parseInt(u32, deleted, 10) catch null,
-            .path = path,
-        });
-    }
+    while (lines.next()) |line| try parseNumstatLine(arena, line, files);
+}
+
+fn parseNumstatLine(arena: Allocator, line: []const u8, files: *std.ArrayList(FileChange)) Allocator.Error!void {
+    var cols = std.mem.splitScalar(u8, line, '\t');
+    const added = cols.next() orelse return;
+    const deleted = cols.next() orelse return;
+    const path = cols.rest();
+    if (path.len == 0) return;
+    try files.append(arena, .{
+        .added = std.fmt.parseInt(u32, added, 10) catch null,
+        .deleted = std.fmt.parseInt(u32, deleted, 10) catch null,
+        .path = path,
+    });
+}
+
+test "a file name with a line break stays one entry" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var files: std.ArrayList(FileChange) = .empty;
+    try parseNumstatLine(arena_state.allocator(), "1\t0\tREADME\n1\t1\tsrc", &files);
+    try testing.expectEqual(1, files.items.len);
+    try testing.expectEqualStrings("README\n1\t1\tsrc", files.items[0].path);
 }
 
 const testing = std.testing;
