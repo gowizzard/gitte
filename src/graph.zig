@@ -56,6 +56,8 @@ pub const Node = struct {
     parents: []const []const u8,
 };
 
+pub const max_lanes = 256;
+
 pub fn layout(arena: Allocator, nodes: []const Node) Allocator.Error!Graph {
     var lanes: std.ArrayList(?[]const u8) = .empty;
     var rows: std.ArrayList(Row) = try .initCapacity(arena, nodes.len);
@@ -98,10 +100,12 @@ pub fn layout(arena: Allocator, nodes: []const Node) Allocator.Error!Graph {
                 continue;
             }
             if (findLane(lanes.items, parent)) |existing| {
+                if (existing == own) continue;
                 try ensureCells(arena, &cells, (existing + 1) * 2);
                 connect(cells.items, own, existing, .down);
                 continue;
             }
+            if (lanes.items.len >= max_lanes and !hasFreeLane(lanes.items)) continue;
             const free = try allocLane(arena, &lanes);
             lanes.items[free] = parent;
             try ensureCells(arena, &cells, (free + 1) * 2);
@@ -126,6 +130,13 @@ fn findLane(lanes: []const ?[]const u8, hash: []const u8) ?usize {
         if (std.mem.eql(u8, target, hash)) return index;
     }
     return null;
+}
+
+fn hasFreeLane(lanes: []const ?[]const u8) bool {
+    for (lanes) |waiting| {
+        if (waiting == null) return true;
+    }
+    return false;
 }
 
 fn allocLane(arena: Allocator, lanes: *std.ArrayList(?[]const u8)) Allocator.Error!usize {
@@ -288,4 +299,25 @@ test "rows know which lanes continue below them" {
     try testing.expectEqualSlices(bool, &.{true}, graph.rows[0].below);
     try testing.expectEqualSlices(bool, &.{ true, true }, graph.rows[1].below);
     try testing.expectEqualSlices(bool, &.{}, graph.rows[2].below);
+}
+
+test "a commit that names the same parent twice is laid out" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const graph = try layout(arena_state.allocator(), &.{
+        .{ .hash = "b", .parents = &.{ "a", "a" } },
+        .{ .hash = "a", .parents = &.{} },
+    });
+    try std.testing.expectEqual(2, graph.rows.len);
+    try std.testing.expectEqual(1, graph.width);
+}
+
+test "a commit with very many parents stays within the lane limit" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parents = try arena.alloc([]const u8, 40000);
+    for (parents, 0..) |*parent, index| parent.* = try std.fmt.allocPrint(arena, "p{d}", .{index});
+    const graph = try layout(arena, &.{.{ .hash = "top", .parents = parents }});
+    try std.testing.expect(graph.width <= max_lanes * 2);
 }

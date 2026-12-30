@@ -36,6 +36,7 @@ const Event = union(enum) {
     key_press: Key,
     mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
+    paste: []const u8,
     color_report: Color.Report,
     cap_kitty_graphics,
     graphics_reply: vaxis.graphics.kitty.Status,
@@ -602,6 +603,8 @@ pub const App = struct {
         try self.vx.enterAltScreen(writer);
         try self.vx.queryTerminal(writer, .fromMilliseconds(500));
         try self.vx.setMouseMode(writer, true);
+        self.vx.setPasteAllocator(self.gpa);
+        try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryColor(writer, .bg);
     }
 
@@ -1141,6 +1144,10 @@ pub const App = struct {
                 }
             },
             .key_press => |key| try self.handleKey(key),
+            .paste => |pasted| {
+                defer self.gpa.free(pasted);
+                try self.handlePaste(pasted);
+            },
             .mouse => |mouse| try self.handleMouse(mouse),
             .control => try self.handleControl(),
             .refresh => if (self.input == null and self.diff_view == null) try self.reload(),
@@ -1160,6 +1167,33 @@ pub const App = struct {
             const text = key.text orelse return;
             const dashed = (input.kind == .branch or input.kind == .worktree) and std.mem.eql(u8, text, " ");
             input.append(if (dashed) "-" else text);
+        }
+        if (input.kind == .search) {
+            var query_buf: [240]u8 = undefined;
+            const query = input.text();
+            @memcpy(query_buf[0..query.len], query);
+            try self.setFilter(query_buf[0..query.len]);
+        }
+    }
+
+    fn handlePaste(self: *App, pasted: []const u8) !void {
+        const input = if (self.input) |*value| value else return;
+        if (!input.asks()) return;
+        const dashed = input.kind == .branch or input.kind == .worktree;
+        var gap = false;
+        var index: usize = 0;
+        while (index < pasted.len) {
+            const slice = pasted[index..][0..gitte.text.step(pasted[index..])];
+            index += slice.len;
+            const blank = slice.len == 1 and (slice[0] == ' ' or slice[0] == '\n' or slice[0] == '\r' or slice[0] == '\t');
+            if (blank) {
+                gap = input.text().len > 0;
+                continue;
+            }
+            if (!gitte.text.isClean(slice, .line)) continue;
+            if (gap) input.append(if (dashed) "-" else " ");
+            gap = false;
+            input.append(slice);
         }
         if (input.kind == .search) {
             var query_buf: [240]u8 = undefined;

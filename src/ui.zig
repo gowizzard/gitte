@@ -7,10 +7,29 @@ const text_rules = @import("gitte").text;
 
 pub var scratch: ?Allocator = null;
 
+const cluster_limit = 64;
+
 pub fn safe(text: []const u8, mode: text_rules.Mode) []const u8 {
-    if (text_rules.isClean(text, mode)) return text;
+    if (text_rules.isClean(text, mode) and !hasWideCluster(text)) return text;
     const arena = scratch orelse return "?";
-    return text_rules.clean(arena, text, mode) catch "?";
+    const cleaned = text_rules.clean(arena, text, mode) catch return "?";
+    if (!hasWideCluster(cleaned)) return cleaned;
+    var out: std.ArrayList(u8) = .empty;
+    var clusters = vaxis.unicode.graphemeIterator(cleaned);
+    while (clusters.next()) |cluster| {
+        const bytes = cluster.bytes(cleaned);
+        out.appendSlice(arena, if (bytes.len > cluster_limit) "\u{FFFD}" else bytes) catch return "?";
+    }
+    return out.items;
+}
+
+fn hasWideCluster(text: []const u8) bool {
+    if (text.len <= cluster_limit) return false;
+    var clusters = vaxis.unicode.graphemeIterator(text);
+    while (clusters.next()) |cluster| {
+        if (cluster.len > cluster_limit) return true;
+    }
+    return false;
 }
 
 pub fn put(win: Window, col: u16, row: u16, width: u16, text: []const u8, style: Style) u16 {
@@ -27,7 +46,10 @@ pub fn put(win: Window, col: u16, row: u16, width: u16, text: []const u8, style:
 
 pub fn fit(arena: Allocator, win: Window, raw: []const u8, width: u16) []const u8 {
     if (width == 0) return "";
-    const text = text_rules.clean(arena, raw, .line) catch return "?";
+    const previous = scratch;
+    scratch = arena;
+    defer scratch = previous;
+    const text = safe(raw, .line);
     if (win.gwidth(text) <= width) return text;
     var used: u16 = 0;
     var end: usize = 0;
