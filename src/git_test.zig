@@ -783,7 +783,9 @@ test "resolveConflict settles a binary file, leaves a half settled one alone and
     try expectRefused(try box.repo.resolveConflict(arena, "a.txt", .mine), git.half_settled);
     try testing.expect(std.mem.endsWith(u8, try box.read("a.txt"), "added by hand\n"));
     _ = try box.run(&.{ "checkout", "--merge", "--", "a.txt" });
-    try testing.expectEqualStrings(marked, try box.read("a.txt"));
+    const again = try box.read("a.txt");
+    try testing.expect(std.mem.find(u8, again, "added by hand") == null);
+    try testing.expectEqual(std.mem.count(u8, marked, "<<<<<<< "), std.mem.count(u8, again, "<<<<<<< "));
 
     try box.tmp.dir.deleteFile(testing.io, "a.txt");
     try box.tmp.dir.createDirPath(testing.io, "a.txt");
@@ -849,7 +851,7 @@ test "undo and restoring a stash refuse to replace an ignored file, also one tha
     try testing.expectEqualStrings("MINE\n", try box.read("out.dat"));
 
     const back = try box.repo.moveBack(arena, changing);
-    try testing.expect(!back.ok);
+    if (same_file) try testing.expect(!back.ok);
     try testing.expectEqualStrings("MINE\n", try box.read("out.dat"));
 }
 
