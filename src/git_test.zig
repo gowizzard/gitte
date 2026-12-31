@@ -1088,3 +1088,71 @@ test "logOfFile returns the commits of one file in the order of the log" {
     try testing.expectEqual(@as(usize, 1), (try box.repo.logOfFile(arena, "a[1].txt", 20)).len);
     try testing.expectEqual(@as(usize, 0), (try box.repo.logOfFile(arena, "missing.txt", 20)).len);
 }
+
+test "a tape survives the file, keeps the first commits only and refuses what it did not write" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tape: git.Tape = .{};
+    tape.set(.status, "# branch.head main\n");
+    tape.set(.note, &.{ 1, 2, 3 });
+    var log: std.ArrayList(u8) = .empty;
+    for (0..git.Tape.commits + 5) |index| try log.print(arena, "{d:0>40}\x00\x00Ada Example\x002 days ago\x002026-01-01\x00\x00subject\x00\n", .{index});
+    tape.set(.log, log.items);
+
+    const bytes = try tape.encode(arena);
+    const back = git.Tape.decode(bytes).?;
+    try testing.expectEqualStrings("# branch.head main\n", back.get(.status));
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, back.get(.note));
+    try testing.expectEqual(@as(usize, git.Tape.commits), (try git.parseLog(arena, back.get(.log))).len);
+
+    try testing.expect(git.Tape.decode("") == null);
+    try testing.expect(git.Tape.decode(bytes[0 .. bytes.len - 1]) == null);
+    try testing.expect(git.Tape.decode(try std.mem.concat(arena, u8, &.{ bytes, "x" })) == null);
+    try testing.expect(git.Tape.decode(try std.mem.concat(arena, u8, &.{ "other ", bytes })) == null);
+    const huge = try std.mem.replaceOwned(u8, arena, bytes, "19\n# branch", "99999999999999999999999\n# branch");
+    try testing.expect(git.Tape.decode(huge) == null);
+}
+
+test "a snapshot played back from its tape shows what the live one showed" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    var env = try testing.environ.createMap(arena);
+    _ = try box.commit("a.txt", "one\n", "feat: one");
+    _ = try box.commit("a.txt", "two\n", "feat: two");
+    _ = try box.run(&.{ "branch", "side" });
+    try box.write("a.txt", "three\n");
+    try box.write("new.txt", "fresh\nfile\n");
+    _ = try box.run(&.{ "config", "gitte.forge", "only-in-the-settings" });
+    const found = try openHere(arena, &env, box.root);
+
+    try testing.expect((try found.snapshot(arena, 50, .first_frame)).tape == null);
+    const live = try found.snapshot(arena, 50, .everything);
+    live.tape.?.save(arena, testing.io, found.home.?);
+    const tape = git.Tape.load(arena, testing.io, found.home.?).?;
+
+    _ = try box.commit("a.txt", "four\n", "feat: made after the tape");
+    const played = try found.snapshotFrom(arena, 50, .first_frame, tape);
+    try testing.expect(played.replayed);
+    try testing.expect(played.tape == null);
+    try testing.expectEqual(live.commits.len, played.commits.len);
+    try testing.expectEqualStrings(live.commits[0].hash, played.commits[0].hash);
+    try testing.expectEqual(live.branches.len, played.branches.len);
+    try testing.expectEqualStrings(live.worktrees[0].branch.?, played.worktrees[0].branch.?);
+    try testing.expectEqual(live.worktrees[0].status.changes, played.worktrees[0].status.changes);
+    try testing.expectEqual(live.changes.?.files.len, played.changes.?.files.len);
+    try testing.expectEqualStrings(live.head.?.message, played.head.?.message);
+    try testing.expectEqualStrings("", played.config.?);
+    try testing.expect(std.mem.find(u8, live.config.?, "only-in-the-settings") != null);
+    try testing.expect(std.mem.find(u8, try live.tape.?.encode(arena), "only-in-the-settings") == null);
+
+    const fresh = try found.snapshotFrom(arena, 50, .everything, tape);
+    try testing.expect(!fresh.replayed);
+    try testing.expectEqualStrings("feat: made after the tape", fresh.commits[0].subject);
+
+    try testing.expect(!(try box.repo.snapshotFrom(arena, 50, .first_frame, tape)).replayed);
+}

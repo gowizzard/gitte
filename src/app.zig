@@ -285,6 +285,7 @@ pub const App = struct {
     home_buf: [std.fs.max_path_bytes]u8 = undefined,
     home_len: usize = 0,
     catch_up: bool = false,
+    replayed: bool = false,
     commits: []const git.Commit = &.{},
     lanes: graph.Graph = .{ .rows = &.{}, .width = 0 },
     all_commits: []const git.Commit = &.{},
@@ -454,6 +455,15 @@ pub const App = struct {
         if (self.start == .browse) {
             self.first_load = true;
             try self.reload();
+            if (self.replayed) {
+                if (tty.getWinsize()) |size| {
+                    try vx.resize(self.gpa, tty.writer(), size);
+                    self.loadDetails();
+                    self.draw();
+                    try vx.render(tty.writer());
+                } else |_| {}
+                try self.reload();
+            }
             self.loadDetails();
             self.keepSshQuiet();
         }
@@ -749,8 +759,21 @@ pub const App = struct {
         _ = self.data_arena.reset(.retain_capacity);
         const arena = self.data_arena.allocator();
 
-        const loaded = try self.repo.snapshot(arena, if (self.first_load) first_limit else log_limit, if (self.first_load) .first_frame else .everything);
-        self.catch_up = self.first_load;
+        const recorded: ?git.Tape = if (self.first_load) recorded: {
+            break :recorded git.Tape.load(arena, self.io, self.repo.home orelse break :recorded null);
+        } else null;
+        const loaded = try self.repo.snapshotFrom(arena, if (self.first_load) first_limit else log_limit, if (self.first_load) .first_frame else .everything, recorded);
+        self.replayed = loaded.replayed;
+        if (loaded.replayed) {
+            const note = recorded.?.get(.note);
+            if (note.len == 3 and !self.theme.reported) self.theme.setBackground(note[0..3].*);
+        }
+        if (loaded.tape) |fresh| save: {
+            var tape = fresh;
+            if (self.theme.reported) tape.set(.note, &self.theme.bg);
+            tape.save(self.frame_arena.allocator(), self.io, loaded.git_dir orelse break :save);
+        }
+        self.catch_up = self.first_load and !loaded.replayed;
         self.first_load = false;
         self.loaded_changes = loaded.changes;
         self.loaded_head = loaded.head;
@@ -785,7 +808,7 @@ pub const App = struct {
             if (self.findCommit(hash)) |index| self.selected = index;
         }
         self.side_selected = @min(self.side_selected, self.sideCount() -| 1);
-        self.askRemote();
+        if (!self.replayed) self.askRemote();
     }
 
     fn markOwn(self: *App, arena: Allocator) !void {

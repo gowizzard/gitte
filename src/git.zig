@@ -1544,26 +1544,35 @@ pub const Repo = struct {
     }
 
     pub fn snapshot(self: Repo, arena: Allocator, limit: u32, scope: Snapshot.Scope) Error!Snapshot {
+        return self.snapshotFrom(arena, limit, scope, null);
+    }
+
+    pub fn snapshotFrom(self: Repo, arena: Allocator, limit: u32, scope: Snapshot.Scope, recorded: ?Tape) Error!Snapshot {
+        const replay: ?Tape = if (self.home != null and scope == .first_frame) recorded else null;
         var limit_buf: [16]u8 = undefined;
         const limit_arg = std.fmt.bufPrint(&limit_buf, "{d}", .{limit}) catch unreachable;
-        var logged: Job = .start(self.io, self.root, self.env, &.{
+        var logged: Job = .from(self, replay, .log, &.{
             "git", "log",     "--exclude=refs/stash", "--all", "--date-order", "--decorate=full",
             "-n",  limit_arg, log_format,             "HEAD",
         });
         defer logged.drop(self.io);
-        var current: Job = .start(self.io, self.root, self.env, &status_argv);
+        var current: Job = .from(self, replay, .status, &status_argv);
         defer current.drop(self.io);
-        var changing: ChangeJobs = .start(self);
+        var changing: ChangeJobs = if (replay) |tape| .{
+            .others = .{ .canned = tape.get(.untracked) },
+            .against_head = .{ .canned = tape.get(.tracked) },
+        } else .start(self);
         defer changing.drop(self.io);
-        var shown: Job = .start(self.io, self.root, self.env, &(show_argv ++ .{ "--end-of-options", "HEAD" }));
+        var shown: Job = .from(self, replay, .shown, &(show_argv ++ .{ "--end-of-options", "HEAD" }));
         defer shown.drop(self.io);
-        var listed: Job = .start(self.io, self.root, self.env, &.{ "git", "worktree", "list", "--porcelain" });
+        var listed: Job = .from(self, replay, .worktrees, &.{ "git", "worktree", "list", "--porcelain" });
         defer listed.drop(self.io);
-        var named: Job = .start(self.io, self.root, self.env, &refs_argv);
+        var named: Job = .from(self, replay, .refs, &refs_argv);
         defer named.drop(self.io);
-        var stashed: Job = if (self.mayHaveStashes(arena)) .start(self.io, self.root, self.env, &stash_argv) else .{};
+        const stash_asked = replay != null or self.mayHaveStashes(arena);
+        var stashed: Job = if (stash_asked) .from(self, replay, .stashes, &stash_argv) else .{};
         defer stashed.drop(self.io);
-        var settings: Job = .start(self.io, self.root, self.env, &.{ "git", "config", "--list", "-z" });
+        var settings: Job = if (replay != null) .{ .canned = "" } else .start(self.io, self.root, self.env, &.{ "git", "config", "--list", "-z" });
         defer settings.drop(self.io);
         var located: Job = if (self.home == null) .start(self.io, self.root, self.env, &.{ "git", "rev-parse", "--absolute-git-dir" }) else .{};
         defer located.drop(self.io);
@@ -1608,7 +1617,22 @@ pub const Repo = struct {
             }
         }
         const merge: Merge = if (in_merge) try self.mergeState(arena) else .{};
+        var tape: ?Tape = null;
+        if (replay == null and scope == .everything) record: {
+            var fresh: Tape = .{};
+            fresh.set(.log, logged.seen orelse break :record);
+            fresh.set(.status, current.seen orelse break :record);
+            fresh.set(.tracked, changing.against_head.seen orelse break :record);
+            fresh.set(.untracked, changing.others.seen orelse break :record);
+            fresh.set(.shown, shown.seen orelse break :record);
+            fresh.set(.worktrees, listed.seen orelse break :record);
+            fresh.set(.refs, named.seen orelse break :record);
+            fresh.set(.stashes, stashed.seen orelse if (stash_asked) break :record else "");
+            tape = fresh;
+        }
         return .{
+            .tape = tape,
+            .replayed = replay != null,
             .merge = merge,
             .worktrees = list,
             .branches = local,
@@ -1871,6 +1895,8 @@ pub const Snapshot = struct {
     changes: ?Details,
     head: ?Details,
     late: bool,
+    tape: ?Tape = null,
+    replayed: bool = false,
 
     pub const Scope = enum { everything, first_frame };
 };
@@ -1892,9 +1918,88 @@ const ChangeJobs = struct {
     }
 };
 
+pub const Tape = struct {
+    parts: [count][]const u8 = @splat(""),
+
+    pub const Part = enum { log, status, tracked, untracked, shown, worktrees, refs, stashes, note };
+    pub const commits = 300;
+    const count = 9;
+    const header = "gitte start\n" ++ log_format ++ "\n" ++ show_format ++ "\n" ++ refs_argv[3] ++ "\n";
+    const largest = 16 << 20;
+
+    pub fn get(tape: Tape, part: Part) []const u8 {
+        return tape.parts[@backingInt(part)];
+    }
+
+    pub fn set(tape: *Tape, part: Part, bytes: []const u8) void {
+        tape.parts[@backingInt(part)] = bytes;
+    }
+
+    fn firstCommits(bytes: []const u8) []const u8 {
+        var seen: usize = 0;
+        for (bytes, 0..) |byte, index| {
+            if (byte != 0) continue;
+            seen += 1;
+            if (seen == commits * 7) return bytes[0 .. index + 1];
+        }
+        return bytes;
+    }
+
+    pub fn encode(tape: Tape, arena: Allocator) Allocator.Error![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, header);
+        for (tape.parts, 0..) |part, index| {
+            const bytes = if (index == @backingInt(Part.log)) firstCommits(part) else part;
+            try out.print(arena, "{d}\n", .{bytes.len});
+            try out.appendSlice(arena, bytes);
+        }
+        return out.items;
+    }
+
+    pub fn decode(bytes: []const u8) ?Tape {
+        var rest = std.mem.cutPrefix(u8, bytes, header) orelse return null;
+        var tape: Tape = .{};
+        for (&tape.parts) |*part| {
+            const digits, const after = std.mem.cutScalar(u8, rest, '\n') orelse return null;
+            const len = std.fmt.parseInt(usize, digits, 10) catch return null;
+            if (len > after.len) return null;
+            part.* = after[0..len];
+            rest = after[len..];
+        }
+        return if (rest.len == 0) tape else null;
+    }
+
+    pub fn path(arena: Allocator, git_dir: []const u8) Allocator.Error![]const u8 {
+        return std.fs.path.join(arena, &.{ git_dir, "gitte", "start" });
+    }
+
+    pub fn load(arena: Allocator, io: Io, git_dir: []const u8) ?Tape {
+        const file = path(arena, git_dir) catch return null;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(largest)) catch return null;
+        return decode(bytes);
+    }
+
+    pub fn save(tape: Tape, arena: Allocator, io: Io, git_dir: []const u8) void {
+        const file = path(arena, git_dir) catch return;
+        const bytes = tape.encode(arena) catch return;
+        if (bytes.len > largest) return;
+        std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(file) orelse return) catch return;
+        const draft = std.fmt.allocPrint(arena, "{s}.draft", .{file}) catch return;
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = draft, .data = bytes }) catch return;
+        std.Io.Dir.renameAbsolute(draft, file, io) catch {};
+    }
+};
+
 const Job = struct {
     child: ?std.process.Child = null,
     failure: ?std.process.SpawnError = null,
+    canned: ?[]const u8 = null,
+    seen: ?[]const u8 = null,
+
+    fn from(repo: Repo, replay: ?Tape, part: Tape.Part, argv: []const []const u8) Job {
+        if (replay) |tape| return .{ .canned = tape.get(part) };
+        return .start(repo.io, repo.root, repo.env, argv);
+    }
 
     fn start(io: Io, cwd: []const u8, env: ?*const std.process.Environ.Map, argv: []const []const u8) Job {
         const child = std.process.spawn(io, .{
@@ -1913,6 +2018,10 @@ const Job = struct {
     }
 
     fn finishWithin(job: *Job, arena: Allocator, io: Io, limit: Io.Limit) Error![]u8 {
+        if (job.canned) |bytes| {
+            job.seen = bytes;
+            return arena.dupe(u8, bytes);
+        }
         if (job.failure) |err| return err;
         const child = &(job.child orelse return error.GitFailed);
         var buffer: [4096]u8 = undefined;
@@ -1927,6 +2036,7 @@ const Job = struct {
             .exited => |code| if (code != 0) return error.GitFailed,
             else => return error.GitFailed,
         }
+        job.seen = out;
         return out;
     }
 
