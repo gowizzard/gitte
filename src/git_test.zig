@@ -1038,3 +1038,53 @@ test "search stops at the first page when it already has enough and reads on whe
     try testing.expectEqual(@as(usize, 2), touched.hashes.len);
     try testing.expectEqual(@as(usize, 322), touched.commits.len);
 }
+
+test "a repository found without Git lists tags and worktrees exactly as Git does" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    var env = try testing.environ.createMap(arena);
+    const head = try box.commit("a.txt", "one\n", "feat: one");
+    const found = try openHere(arena, &env, box.root);
+
+    try testing.expectEqual(@as(usize, 0), (try found.tags(arena)).len);
+    _ = try box.run(&.{ "tag", "v1" });
+    try testing.expectEqual(@as(usize, 1), (try found.tags(arena)).len);
+    _ = try box.run(&.{ "pack-refs", "--all" });
+    try testing.expectEqualStrings("v1", (try found.tags(arena))[0].name);
+
+    const alone = try found.listing(arena);
+    const asked = try box.repo.worktrees(arena);
+    try testing.expectEqual(@as(usize, 1), alone.worktrees.len);
+    try testing.expectEqualStrings(asked[0].path, alone.worktrees[0].path);
+    try testing.expectEqualStrings(head, alone.worktrees[0].head);
+    try testing.expectEqualStrings(asked[0].head, alone.worktrees[0].head);
+    try testing.expectEqualStrings(asked[0].branch.?, alone.worktrees[0].branch.?);
+
+    _ = try box.run(&.{ "worktree", "add", "--quiet", "-b", "side", "linked" });
+    try testing.expectEqual(@as(usize, 2), (try found.listing(arena)).worktrees.len);
+}
+
+test "logOfFile returns the commits of one file in the order of the log" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit("a.txt", "one\n", "feat: one");
+    _ = try box.commit("b.txt", "other\n", "feat: other file");
+    const last = try box.commit("a.txt", "two\n", "feat: two");
+    try box.write("a[1].txt", "odd name\n");
+    _ = try box.run(&.{ "add", "--", "a[1].txt" });
+    _ = try box.run(&.{ "commit", "--quiet", "-m", "feat: odd name" });
+
+    const both = try box.repo.logOfFile(arena, "a.txt", 20);
+    try testing.expectEqual(@as(usize, 2), both.len);
+    try testing.expectEqualStrings(last, both[0].hash);
+    try testing.expectEqualStrings("feat: one", both[1].subject);
+    try testing.expectEqual(@as(usize, 1), (try box.repo.logOfFile(arena, "a.txt", 1)).len);
+    try testing.expectEqual(@as(usize, 1), (try box.repo.logOfFile(arena, "a[1].txt", 20)).len);
+    try testing.expectEqual(@as(usize, 0), (try box.repo.logOfFile(arena, "missing.txt", 20)).len);
+}

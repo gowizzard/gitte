@@ -880,7 +880,39 @@ pub const Repo = struct {
         return try std.fmt.allocPrint(arena, "refs/tags/{s}", .{name});
     }
 
+    fn mayHaveTags(self: Repo, arena: Allocator) bool {
+        const common = self.shared(arena) orelse return true;
+        const tables = std.fs.path.join(arena, &.{ common, "reftable" }) catch return true;
+        if (std.Io.Dir.cwd().access(self.io, tables, .{})) |_| return true else |_| {}
+        const packed_path = std.fs.path.join(arena, &.{ common, "packed-refs" }) catch return true;
+        if (std.Io.Dir.cwd().readFileAlloc(self.io, packed_path, arena, .limited(64 << 20))) |bytes| {
+            if (std.mem.find(u8, bytes, " refs/tags/") != null) return true;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return true,
+        }
+        const loose = std.fs.path.join(arena, &.{ common, "refs", "tags" }) catch return true;
+        var dir = std.Io.Dir.cwd().openDir(self.io, loose, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return true,
+        };
+        defer dir.close(self.io);
+        var entries = dir.iterate();
+        const first = entries.next(self.io) catch return true;
+        return first != null;
+    }
+
+    fn onlyWorktree(self: Repo, arena: Allocator) bool {
+        const home = self.home orelse return false;
+        const inside = std.fs.path.join(arena, &.{ self.root, ".git" }) catch return false;
+        if (!std.mem.eql(u8, home, inside)) return false;
+        const linked = std.fs.path.join(arena, &.{ home, "worktrees" }) catch return false;
+        std.Io.Dir.cwd().access(self.io, linked, .{}) catch |err| return err == error.FileNotFound;
+        return false;
+    }
+
     pub fn tags(self: Repo, arena: Allocator) Error![]const Tag {
+        if (!self.mayHaveTags(arena)) return &.{};
         const out = self.read(arena, &.{
             "git", "for-each-ref", "--sort=-creatordate", "--format=%(refname:lstrip=2)%00%(objectname)%00%(*objectname)", "refs/tags",
         }) catch |err| switch (err) {
@@ -972,6 +1004,8 @@ pub const Repo = struct {
     }
 
     pub fn lost(self: Repo, arena: Allocator, limit: usize) Error![]const Lost {
+        var reached: Job = .start(self.io, self.root, self.env, &.{ "git", "rev-list", "--all" });
+        defer reached.drop(self.io);
         const out = self.read(arena, &.{
             "git", "log", "--walk-reflogs", "-n", "400", "--format=%H%x00%gs%x00%ar%x00%s%x00", "HEAD", "--",
         }) catch |err| switch (err) {
@@ -979,8 +1013,6 @@ pub const Repo = struct {
             else => |e| return e,
         };
         var seen: std.ArrayList(Lost) = .empty;
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(arena, &.{ "git", "rev-list", "--no-walk=unsorted" });
         var fields = std.mem.splitScalar(u8, out, 0);
         while (true) {
             const raw = fields.next() orelse break;
@@ -1000,16 +1032,17 @@ pub const Repo = struct {
                 .age = std.mem.trimEnd(u8, try text_rules.clean(arena, age, .line), " ago"),
                 .how = try text_rules.clean(arena, how, .line),
             });
-            try argv.append(arena, hash);
         }
         if (seen.items.len == 0) return &.{};
-        try argv.appendSlice(arena, &.{ "--not", "--all" });
-        const unreachable_out = self.read(arena, argv.items) catch return &.{};
+        const reachable_out = reached.finish(arena, self.io) catch return &.{};
+        var reachable: std.StringHashMapUnmanaged(void) = .empty;
+        var known_lines = std.mem.tokenizeAny(u8, reachable_out, "\r\n");
+        while (known_lines.next()) |line| try reachable.put(arena, line, {});
 
         var list: std.ArrayList(Lost) = .empty;
         for (seen.items) |entry| {
             if (list.items.len >= limit) break;
-            if (std.mem.find(u8, unreachable_out, entry.hash) != null) try list.append(arena, entry);
+            if (!reachable.contains(entry.hash)) try list.append(arena, entry);
         }
         return list.items;
     }
@@ -1375,6 +1408,18 @@ pub const Repo = struct {
         return found.items;
     }
 
+    pub fn logOfFile(self: Repo, arena: Allocator, path: []const u8, limit: u32) Error![]Commit {
+        var limit_buf: [16]u8 = undefined;
+        const limit_arg = std.fmt.bufPrint(&limit_buf, "{d}", .{limit}) catch unreachable;
+        const spec = try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path});
+        var job: Job = .start(self.io, self.root, self.env, &.{
+            "git", "log",     "--exclude=refs/stash", "--all", "--date-order", "--decorate=full",
+            "-n",  limit_arg, log_format,             "HEAD",  "--",           spec,
+        });
+        defer job.drop(self.io);
+        return self.logFrom(arena, &job);
+    }
+
     pub const Touched = struct { commits: []Commit, hashes: []const []const u8 };
 
     pub fn touching(self: Repo, arena: Allocator, path: []const u8, depth: u32) Error!Touched {
@@ -1470,7 +1515,11 @@ pub const Repo = struct {
     pub fn listing(self: Repo, arena: Allocator) Error!Listing {
         var named: Job = .start(self.io, self.root, self.env, &refs_argv);
         defer named.drop(self.io);
-        const list = try self.worktrees(arena);
+        const list = if (self.onlyWorktree(arena)) alone: {
+            const single = try arena.alloc(Worktree, 1);
+            single[0] = try self.currentWorktree(arena);
+            break :alone single;
+        } else try self.worktrees(arena);
         const refs = try splitRefs(arena, try named.finish(arena, self.io));
         const local = try parseBranches(arena, refs.heads);
         return .{ .worktrees = list, .local = local, .remote_only = try parseRemoteBranches(arena, refs.remotes, local) };

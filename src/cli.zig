@@ -770,6 +770,7 @@ fn log(context: Context) !void {
 
 fn fileLog(context: Context, path: []const u8) ![]git.Commit {
     const arena = context.arena;
+    if (context.options.search == null) return context.repo.logOfFile(arena, path, context.options.limit);
     const history = try context.repo.touching(arena, path, search_depth);
     const hashes = history.hashes;
     var found: std.ArrayList(git.Commit) = .empty;

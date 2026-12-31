@@ -42,7 +42,17 @@ The first frame of the browse view is on the screen about 11 ms after `App.init`
 - **The terminal is asked before the load.** `App.run` switches to the alternate screen and sends the capability queries first, so the answers arrive while Git runs and the first frame already has the graphics. The screen is empty for the length of the load, about 10 ms.
 - The first start of a freshly built binary takes about 200 ms longer on macOS, once per build.
 
-The commands for agents follow the same rule: what does not depend on each other starts together. `status` is one batch (`Repo.overview`), `branches` reads the worktrees, their statuses and the references side by side (`Repo.listing`), `diff` starts the patch and the list of new files together and only asks for the empty tree when `HEAD` does not exist, `log --file` runs the file history next to the log (`Repo.touching`), and `log --search` starts a log of 300 commits next to the full one and stops the full one when the short one already holds enough hits (`Repo.search`). A command that needs one answer from Git cannot be faster than Git: it costs one `git` process and about 2 ms.
+The commands for agents follow the same rule: what does not depend on each other starts together, and a process is not started for a question a file answers.
+
+- `status` is one batch (`Repo.overview`).
+- `branches` reads the status and the references side by side (`Repo.listing`). Without the folder `worktrees` in the Git directory there is only one worktree, and its branch and commit are in the status already, so `git worktree list` is not asked (`Repo.onlyWorktree`).
+- `diff` starts the patch and the list of new files together and only asks for the empty tree when `HEAD` does not exist.
+- `log --file` without `--search` is one `git log -- <path>` with the limit of the command (`Repo.logOfFile`), so it also finds commits older than the newest 3000. With `--search` it runs the file history next to the log of 3000 commits (`Repo.touching`).
+- `log --search` starts a log of 300 commits next to the full one and stops the full one when the short one already holds enough hits (`Repo.search`).
+- `lost` starts `git rev-list --all` next to the reflog and looks the reflog entries up in that list. `git rev-list --not --all` after the reflog gave the same answer in a second round.
+- `tag` and `stash list` do not start Git when the Git directory holds no tag or no stash (`Repo.mayHaveTags`, `Repo.mayHaveStashes`).
+
+A command that needs one answer from Git cannot be faster than Git. Of the 6 ms a small `git` call takes, Git works for 1 to 2 ms (`GIT_TRACE_PERFORMANCE`); the rest is the start of the process, and gitte adds about 1 ms of its own.
 
 ## Graph layout
 
