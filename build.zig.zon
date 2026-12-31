@@ -1,6 +1,6 @@
 .{
     .name = .gitte,
-    .version = "0.6.0",
+    .version = "0.6.1",
     .fingerprint = 0x8e6d0d6024597b6f,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
