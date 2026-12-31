@@ -871,3 +871,170 @@ test "resolveConflict knows a file Git wrote in another conflict style" {
     try expectOk(try box.repo.resolveConflict(arena, "a.txt", .mine));
     try testing.expectEqualStrings("top by them\nbase\nmine\n", try box.read("a.txt"));
 }
+
+fn openHere(arena: Allocator, env: *const std.process.Environ.Map, path: []const u8) !git.Repo {
+    var found = try git.Repo.open(arena, testing.io, env, path);
+    found.env = env;
+    return found;
+}
+
+test "open finds the repository without asking Git and agrees with Git" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit("a.txt", "one\n", "feat: one");
+    try box.tmp.dir.createDirPath(testing.io, "deep/er");
+    var env = try testing.environ.createMap(arena);
+
+    const top = try openHere(arena, &env, box.root);
+    try testing.expectEqualStrings(try box.run(&.{ "rev-parse", "--show-toplevel" }), top.root);
+    try testing.expectEqualStrings(try box.run(&.{ "rev-parse", "--absolute-git-dir" }), top.home.?);
+
+    const nested = try openHere(arena, &env, try std.fs.path.join(arena, &.{ box.root, "deep", "er" }));
+    try testing.expectEqualStrings(top.root, nested.root);
+    try testing.expectEqualStrings(top.home.?, try nested.gitDir(arena));
+
+    try testing.expectError(error.NotARepository, git.Repo.open(arena, testing.io, &env, try std.fs.path.join(arena, &.{ box.root, ".git" })));
+}
+
+test "open follows the pointer of a linked worktree" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit("a.txt", "one\n", "feat: one");
+    _ = try box.run(&.{ "worktree", "add", "--quiet", "-b", "side", "linked" });
+    var env = try testing.environ.createMap(arena);
+    const linked_path = try std.fs.path.join(arena, &.{ box.root, "linked" });
+
+    const linked = try openHere(arena, &env, linked_path);
+    try testing.expectEqualStrings(linked_path, linked.root);
+    const asked = try git.run(arena, testing.io, linked_path, &.{ "git", "rev-parse", "--absolute-git-dir" });
+    try testing.expectEqualStrings(std.mem.trim(u8, asked, "\r\n"), linked.home.?);
+
+    _ = try box.run(&.{ "stash", "list" });
+    try box.write("linked/a.txt", "two\n");
+    _ = try git.run(arena, testing.io, linked_path, &.{ "git", "stash", "push", "--quiet" });
+    const seen = try linked.overview(arena);
+    try testing.expectEqual(@as(usize, 1), seen.stashes.len);
+    try testing.expectEqualStrings("side", seen.worktree.branch.?);
+}
+
+test "open leaves the decision to Git when the environment steers it, in a bare repository and in a broken one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit("a.txt", "one\n", "feat: one");
+    var env = try testing.environ.createMap(arena);
+
+    _ = try box.run(&.{ "init", "--quiet", "--bare", "store.git" });
+    try testing.expectError(error.NotARepository, git.Repo.open(arena, testing.io, &env, try std.fs.path.join(arena, &.{ box.root, "store.git" })));
+
+    try box.tmp.dir.createDirPath(testing.io, "broken/.git");
+    const broken = try openHere(arena, &env, try std.fs.path.join(arena, &.{ box.root, "broken" }));
+    try testing.expectEqualStrings(box.root, broken.root);
+    try testing.expect(broken.home == null);
+
+    try testing.expect((try openHere(arena, &env, box.root)).home != null);
+    try env.put("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+    const steered = try openHere(arena, &env, box.root);
+    try testing.expect(steered.home == null);
+    try testing.expectEqualStrings(box.root, steered.root);
+}
+
+test "a repository found without Git sees stashes and a merge exactly as Git does" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    var env = try testing.environ.createMap(arena);
+    try startConflict(&box);
+    const found = try openHere(arena, &env, box.root);
+
+    const merging = try found.snapshot(arena, 50, .everything);
+    try testing.expect(merging.merge.active);
+    try testing.expectEqual(@as(usize, 0), merging.stashes.len);
+    try testing.expectEqualStrings(found.home.?, merging.git_dir.?);
+
+    _ = try box.run(&.{ "merge", "--abort" });
+    try testing.expect(!(try found.mergeState(arena)).active);
+
+    try box.write("a.txt", "kept for later\n");
+    _ = try box.run(&.{ "stash", "push", "--quiet" });
+    try testing.expectEqual(@as(usize, 1), (try found.snapshot(arena, 50, .first_frame)).stashes.len);
+    _ = try box.run(&.{ "pack-refs", "--all" });
+    try testing.expectEqual(@as(usize, 1), (try found.overview(arena)).stashes.len);
+    _ = try box.run(&.{ "stash", "drop", "--quiet" });
+    try testing.expectEqual(@as(usize, 0), (try found.overview(arena)).stashes.len);
+}
+
+test "the snapshot reads branches, remote branches and the remote's main branch from one listing" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    const head = try box.commit("a.txt", "one\n", "feat: one");
+    _ = try box.run(&.{ "update-ref", "refs/remotes/origin/main", head });
+    _ = try box.run(&.{ "update-ref", "refs/remotes/origin/feature/far", head });
+    _ = try box.run(&.{ "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main" });
+    _ = try box.run(&.{ "branch", "quiet" });
+
+    const loaded = try box.repo.snapshot(arena, 50, .everything);
+    const local = try box.repo.branches(arena);
+    const remote = try box.repo.remoteBranches(arena, local);
+    try testing.expectEqual(local.len, loaded.branches.len);
+    for (local, loaded.branches) |want, got| {
+        try testing.expectEqualStrings(want.name, got.name);
+        try testing.expectEqualStrings(want.hash, got.hash);
+        try testing.expectEqual(want.current, got.current);
+    }
+    try testing.expectEqual(remote.len, loaded.remotes.len);
+    for (remote, loaded.remotes) |want, got| try testing.expectEqualStrings(want.name, got.name);
+
+    var known = box.repo;
+    known.remote_heads = loaded.remote_heads;
+    try testing.expectEqualStrings((try box.repo.mainBranch(arena, "origin")).?, (try known.mainBranch(arena, "origin")).?);
+
+    const listed = try box.repo.listing(arena);
+    try testing.expectEqual(local.len, listed.local.len);
+    try testing.expectEqual(remote.len, listed.remote_only.len);
+    try testing.expectEqual(@as(usize, 1), listed.worktrees.len);
+}
+
+test "search stops at the first page when it already has enough and reads on when it has not" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var box: Sandbox = try .init(arena);
+    defer box.deinit();
+    _ = try box.commit("a.txt", "one\n", "feat: needle at the bottom");
+    var stream: std.ArrayList(u8) = .empty;
+    for (0..320) |index| {
+        try stream.print(arena, "commit refs/heads/main\ncommitter Ada Example <ada@example.com> {d} +0000\ndata 9\nfiller {d:0>2}\n", .{ 1700000000 + index, index % 100 });
+        if (index == 0) try stream.appendSlice(arena, "from refs/heads/main^0\n");
+        try stream.append(arena, '\n');
+    }
+    try box.write("stream", stream.items);
+    _ = try git.run(arena, testing.io, box.root, &.{ "sh", "-c", "git fast-import --quiet --force < stream" });
+    _ = try box.run(&.{ "reset", "--quiet", "--hard", "main" });
+    _ = try box.commit("a.txt", "two\n", "feat: needle on top");
+
+    const first = try box.repo.search(arena, "needle", 3000, 1);
+    try testing.expectEqual(@as(usize, 1), first.len);
+    try testing.expectEqualStrings("feat: needle on top", first[0].subject);
+
+    const both = try box.repo.search(arena, "needle", 3000, 5);
+    try testing.expectEqual(@as(usize, 2), both.len);
+    try testing.expectEqualStrings("feat: needle at the bottom", both[1].subject);
+
+    const touched = try box.repo.touching(arena, "a.txt", 3000);
+    try testing.expectEqual(@as(usize, 2), touched.hashes.len);
+    try testing.expectEqual(@as(usize, 322), touched.commits.len);
+}

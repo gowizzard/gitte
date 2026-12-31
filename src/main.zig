@@ -168,7 +168,7 @@ fn show(init: std.process.Init, args: []const [:0]const u8) !void {
         }
     }
 
-    const repo = gitte.git.Repo.open(arena, init.io, path) catch |err| switch (err) {
+    const repo = gitte.git.Repo.open(arena, init.io, init.environ_map, path) catch |err| switch (err) {
         error.NotARepository => fail("{s} is not inside a Git repository", .{path}),
         error.NoSuchFolder => fail("{s} does not exist", .{path}),
         error.GitMissing => fail("git is not installed or not on the PATH", .{}),

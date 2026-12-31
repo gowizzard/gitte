@@ -27,6 +27,7 @@ const Window = vaxis.Window;
 const Key = vaxis.Key;
 
 const log_limit = 3000;
+const first_limit = 300;
 const sidebar_width = 36;
 const detail_threshold = 110;
 const wheel_step = 3;
@@ -281,6 +282,9 @@ pub const App = struct {
     repo: git.Repo,
     root_buf: [std.fs.max_path_bytes]u8 = undefined,
     root_len: usize = 0,
+    home_buf: [std.fs.max_path_bytes]u8 = undefined,
+    home_len: usize = 0,
+    catch_up: bool = false,
     commits: []const git.Commit = &.{},
     lanes: graph.Graph = .{ .rows = &.{}, .width = 0 },
     all_commits: []const git.Commit = &.{},
@@ -388,10 +392,16 @@ pub const App = struct {
         };
         errdefer app.deinit();
 
-        const repo = try git.Repo.open(app.frame_arena.allocator(), io, path);
+        const repo = try git.Repo.open(app.frame_arena.allocator(), io, env, path);
         if (repo.root.len > app.root_buf.len) return error.NameTooLong;
         @memcpy(app.root_buf[0..repo.root.len], repo.root);
         app.root_len = repo.root.len;
+        if (repo.home) |home| {
+            if (home.len <= app.home_buf.len) {
+                @memcpy(app.home_buf[0..home.len], home);
+                app.home_len = home.len;
+            }
+        }
         try env.put("GIT_TERMINAL_PROMPT", "0");
         app.repo = .{ .io = io, .root = "", .env = env };
         return app;
@@ -411,6 +421,7 @@ pub const App = struct {
 
     pub fn run(self: *App) !void {
         self.repo.root = self.root_buf[0..self.root_len];
+        if (self.home_len > 0) self.repo.home = self.home_buf[0..self.home_len];
 
         var tty_buf: [4096]u8 = undefined;
         var tty = try vaxis.Tty.init(self.io, &tty_buf);
@@ -502,7 +513,13 @@ pub const App = struct {
             }
             self.draw();
             try vx.render(tty.writer());
-            if (self.late_statuses) {
+            if (self.catch_up) {
+                self.late_statuses = false;
+                try self.reload();
+                self.loadDetails();
+                self.draw();
+                try vx.render(tty.writer());
+            } else if (self.late_statuses) {
                 self.late_statuses = false;
                 self.worktrees = self.repo.otherStatuses(self.data_arena.allocator(), self.worktrees) catch self.worktrees;
                 self.draw();
@@ -732,7 +749,8 @@ pub const App = struct {
         _ = self.data_arena.reset(.retain_capacity);
         const arena = self.data_arena.allocator();
 
-        const loaded = try self.repo.snapshot(arena, log_limit, if (self.first_load) .first_frame else .everything);
+        const loaded = try self.repo.snapshot(arena, if (self.first_load) first_limit else log_limit, if (self.first_load) .first_frame else .everything);
+        self.catch_up = self.first_load;
         self.first_load = false;
         self.loaded_changes = loaded.changes;
         self.loaded_head = loaded.head;

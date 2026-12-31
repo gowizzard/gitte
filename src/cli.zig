@@ -573,7 +573,7 @@ pub fn run(init: std.process.Init, command: Command, args: []const [:0]const u8)
     if (options.help) return print(io, help(command));
 
     try init.environ_map.put("GIT_TERMINAL_PROMPT", "0");
-    var repo = git.Repo.open(arena, io, options.path) catch |err| switch (err) {
+    var repo = git.Repo.open(arena, io, init.environ_map, options.path) catch |err| switch (err) {
         error.NotARepository => failWith(arena, io, options.json, try std.fmt.allocPrint(
             arena,
             "{s} is not inside a Git repository",
@@ -701,10 +701,14 @@ fn value(arena: Allocator, io: Io, json: bool, args: []const [:0]const u8, index
 
 fn status(context: Context) !void {
     const arena = context.arena;
-    const worktree = try context.current();
-    const changes = try context.repo.changes(arena);
-    const stashes = try context.repo.stashes(arena);
-    const merge = try context.repo.mergeState(arena);
+    const seen = context.repo.overview(arena) catch |err| switch (err) {
+        error.GitFailed => context.fail("{s} is not a worktree of this repository", .{context.repo.root}),
+        else => |e| return e,
+    };
+    const worktree = seen.worktree;
+    const changes = seen.changes;
+    const stashes = seen.stashes;
+    const merge = seen.merge;
 
     var text: std.ArrayList(u8) = .empty;
     try text.print(arena, "branch   {s}\n", .{worktree.branch orelse "none, detached"});
@@ -766,9 +770,10 @@ fn log(context: Context) !void {
 
 fn fileLog(context: Context, path: []const u8) ![]git.Commit {
     const arena = context.arena;
-    const hashes = try context.repo.fileHistory(arena, path, search_depth);
+    const history = try context.repo.touching(arena, path, search_depth);
+    const hashes = history.hashes;
     var found: std.ArrayList(git.Commit) = .empty;
-    for (try context.repo.log(arena, search_depth)) |entry| {
+    for (history.commits) |entry| {
         if (found.items.len >= context.options.limit) break;
         const touched = for (hashes) |hash| {
             if (std.mem.eql(u8, hash, entry.hash)) break true;
@@ -923,13 +928,7 @@ fn resolve(context: Context) !void {
 }
 
 fn search(context: Context, query: []const u8) ![]git.Commit {
-    const arena = context.arena;
-    var found: std.ArrayList(git.Commit) = .empty;
-    for (try context.repo.log(arena, search_depth)) |entry| {
-        if (found.items.len >= context.options.limit) break;
-        if (git.matches(entry, query)) try found.append(arena, entry);
-    }
-    return found.items;
+    return context.repo.search(context.arena, query, search_depth, context.options.limit);
 }
 
 fn reviewCommand(context: Context) !void {
@@ -1115,9 +1114,10 @@ fn worktreeCommand(context: Context) !void {
 
 fn branches(context: Context) !void {
     const arena = context.arena;
-    const worktrees = try context.repo.worktrees(arena);
-    const local = try context.repo.branches(arena);
-    const remote_only = try context.repo.remoteBranches(arena, local);
+    const listed = try context.repo.listing(arena);
+    const worktrees = listed.worktrees;
+    const local = listed.local;
+    const remote_only = listed.remote_only;
 
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(arena, "worktrees\n");
